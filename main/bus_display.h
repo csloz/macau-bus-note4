@@ -11,6 +11,9 @@ void BusDisplayInit(zectrix_epd_handle_t epd);
 // BusDisplayPaint (or BusDisplayPaintRows for a fast partial band update).
 HearthCanvas& BusDisplayCanvas();
 
+// The panel handle behind the display boundary (for the LVGL glue).
+zectrix_epd_handle_t BusDisplayEpd();
+
 // Flip mode: everything is painted rotated 180 degrees. UP/DOWN key
 // swapping is handled in the UI layer.
 void BusDisplaySetFlip(bool flip);

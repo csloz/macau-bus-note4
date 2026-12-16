@@ -1,8 +1,21 @@
-// On-device settings UI for the NOTE4 bus board.
+// On-device settings UI for the NOTE4 bus board — LVGL 9 screens.
 //
 // Pages: card (main loop) -> menu -> wifi list -> password keyboard,
 // and stop form (STOP + ROUTE dropdown fields, OK/CANCEL buttons).
-// Chinese text renders via the embedded 16x16 CJK bitmap font.
+// Every page is an LVGL screen of row buttons; selection is managed here
+// (UP/DOWN/OK from the key queue) and painted by LVGL in I1 (1bpp). The
+// epd_lvgl glue pushes a full-screen refresh on every flush (fast waveform
+// plus a periodic OTP safety net — see components/epd_lvgl).
+//
+// Text: font_cjk12 (WenQuanYi 12px subset: ASCII + stop-name CJK) for the
+// compact lists, font_asc16/32/48 (TRMNL16-derived 8x16 at 1x/2x/3x) for
+// the ASCII scales. Baseline contract: a 12px glyph's top sits at
+// row_y + 10 - h - y_off, which font_cjk12's line_height/base_line pair
+// reproduces exactly (see tools/gen_lvgl_font.py).
+//
+// Threading: LVGL is owned by the UI task. Console entry points
+// (BusUiOpenMenu) post key events onto the queue instead of touching
+// widgets directly.
 #include "bus_ui.h"
 
 #include <cstdio>
@@ -10,11 +23,14 @@
 
 #include "esp_log.h"
 #include "esp_system.h"
+#include "esp_wifi.h"  // ESP_ERR_WIFI_STATE (scan retry in StartWifiList)
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
 #include "freertos/task.h"
+#include "lvgl.h"
 
-#include "hearth_canvas.h"
+#include "epd_lvgl.h"
+#include "lvgl_fonts.h"
 
 #include "bus_api.h"
 #include "bus_buttons.h"
@@ -22,106 +38,29 @@
 #include "bus_display.h"
 #include "bus_stops_data.h"
 #include "bus_wifi.h"
-#include "u8g2_font.h"
-#include "u8g2_font_macau.h"
 
 namespace {
 
 constexpr const char* kTag = "bus.ui";
-constexpr int kW = HearthCanvas::kWidth;
+constexpr int kW = 400;
+constexpr int kH = 300;
 constexpr int kHeaderH = 40;
 
-// CJK/UI text renders from the compact u8g2 WenQuanYi 12px font (a few KB).
-constexpr const uint8_t* kFont = u8g2_font_wqy12_t_macau;
-constexpr int kFontAscent = 10;  // cap/CJK height above the baseline
-
-// List pages: scale-2 ASCII rows (wifi, routes).
-constexpr int kRowH = 32;
+// List geometry (matches the canvas UI's rows so the layout is familiar).
 constexpr int kListY0 = kHeaderH;
-constexpr int kListY1 = kListY0 + 8 * kRowH + 8;
-constexpr int kRowsVisible = 8;
-
-// Stop dropdown: compact 16px rows fit 15 on screen.
+constexpr int kHintY = 282;
+constexpr int kWifiRowH = 20;
+constexpr int kWifiRowsVisible = 12;
 constexpr int kStopRowH = 16;
 constexpr int kStopRowsVisible = 15;
+constexpr int kRouteRowH = 32;
+constexpr int kRouteRowsVisible = 7;
+constexpr int kRouteY0 = 58;
 
-// ---------- UTF-8 / CJK text drawing ----------
-//
-// ASCII renders with the built-in 8x16 font; CJK codepoints (U+2E80..U+9FFF)
-// render from the embedded 16x16 bitmap font, vertically centered on the
-// scale-2 ASCII line (32 px). Everything else draws as a hollow box.
-
-int DecodeCp(const char* s, int* len) {
-    const uint8_t b = static_cast<uint8_t>(s[0]);
-    if (b < 0x80) {
-        *len = 1;
-        return b;
-    }
-    if ((b & 0xE0) == 0xC0 && (static_cast<uint8_t>(s[1]) & 0xC0) == 0x80) {
-        *len = 2;
-        return ((b & 0x1F) << 6) | (s[1] & 0x3F);
-    }
-    if ((b & 0xF0) == 0xE0 && (static_cast<uint8_t>(s[1]) & 0xC0) == 0x80 &&
-        (static_cast<uint8_t>(s[2]) & 0xC0) == 0x80) {
-        *len = 3;
-        return ((b & 0x0F) << 12) | ((s[1] & 0x3F) << 6) | (s[2] & 0x3F);
-    }
-    *len = 1;
-    return 0xFFFD;  // replacement character
-}
-
-int TextUtf8(int x, int y, const char* s, int max_px, bool inverted) {
-    auto& c = BusDisplayCanvas();
-    int i = 0;
-    while (s[i] != '\0') {
-        int len = 0;
-        const int cp = DecodeCp(s + i, &len);
-        if (x + 16 > max_px) break;
-        if (cp < 0x80) {
-            char buf[2] = {static_cast<char>(cp), '\0'};
-            c.Text(x, y, buf, 2, inverted);
-        } else {
-            // 12px u8g2 glyph, vertically centered on the 32px ASCII line.
-            u8g2font::DrawGlyph(c, kFont, x, y + 8 + kFontAscent,
-                                static_cast<uint16_t>(cp), inverted);
-        }
-        x += 16;
-        i += len;
-    }
-    return x;
-}
-
-// Scale-1 variant: ASCII 8px wide, CJK 12px via the u8g2 font.
-int TextUtf8Small(int x, int y, const char* s, int max_px) {
-    auto& c = BusDisplayCanvas();
-    int i = 0;
-    while (s[i] != '\0') {
-        int len = 0;
-        const int cp = DecodeCp(s + i, &len);
-        if (cp < 0x80) {
-            if (x + 8 > max_px) break;
-            char buf[2] = {static_cast<char>(cp), '\0'};
-            c.Text(x, y, buf, 1, false);
-            x += 8;
-        } else {
-            x += u8g2font::DrawGlyph(c, kFont, x, y + kFontAscent,
-                                     static_cast<uint16_t>(cp), false);
-        }
-        i += len;
-    }
-    return x;
-}
-
-// 12px u8g2 text: whole line (English + Chinese) in one pass.
-int TextSmall12(int x, int y_base, const char* s, int max_px, bool inverted) {
-    return u8g2font::DrawText(BusDisplayCanvas(), kFont, x, y_base, s, max_px,
-                              inverted);
-}
-
-// ---------- keyboard cell model ----------
+// ---------- keyboard cell model (unchanged from the canvas UI) ----------
 constexpr int kKbCols = 10;
 constexpr int kKbRows = 4;          // 3 char rows + nav row
-constexpr int kKbCellW = 32;
+constexpr int kKbCellW = 32;        // pitch
 constexpr int kKbCellH = 34;
 constexpr int kKbPitchY = 36;
 constexpr int kKbX0 = (kW - kKbCols * kKbCellW) / 2;  // 40
@@ -150,34 +89,34 @@ constexpr KbCell Act(uint8_t action, const char* label) { return {label, 0, acti
 enum KbMode { KB_LOWER = 0, KB_UPPER, KB_SYM1, KB_SYM2, KB_MODE_COUNT };
 
 constexpr KbCell kLowerRows[3][kKbCols] = {
-    {Key("q",'q'), Key("w",'w'), Key("e",'e'), Key("r",'r'), Key("t",'t'),
-     Key("y",'y'), Key("u",'u'), Key("i",'i'), Key("o",'o'), Key("p",'p')},
-    {Key("a",'a'), Key("s",'s'), Key("d",'d'), Key("f",'f'), Key("g",'g'),
-     Key("h",'h'), Key("j",'j'), Key("k",'k'), Key("l",'l'), None()},
-    {Mode("ABC"), Key("z",'z'), Key("x",'x'), Key("c",'c'), Key("v",'v'),
-     Key("b",'b'), Key("n",'n'), Key("m",'m'), Del(), None()},
+    {Key("q", 'q'), Key("w", 'w'), Key("e", 'e'), Key("r", 'r'), Key("t", 't'),
+     Key("y", 'y'), Key("u", 'u'), Key("i", 'i'), Key("o", 'o'), Key("p", 'p')},
+    {Key("a", 'a'), Key("s", 's'), Key("d", 'd'), Key("f", 'f'), Key("g", 'g'),
+     Key("h", 'h'), Key("j", 'j'), Key("k", 'k'), Key("l", 'l'), None()},
+    {Mode("ABC"), Key("z", 'z'), Key("x", 'x'), Key("c", 'c'), Key("v", 'v'),
+     Key("b", 'b'), Key("n", 'n'), Key("m", 'm'), Del(), None()},
 };
 constexpr KbCell kUpperRows[3][kKbCols] = {
-    {Key("Q",'Q'), Key("W",'W'), Key("E",'E'), Key("R",'R'), Key("T",'T'),
-     Key("Y",'Y'), Key("U",'U'), Key("I",'I'), Key("O",'O'), Key("P",'P')},
-    {Key("A",'A'), Key("S",'S'), Key("D",'D'), Key("F",'F'), Key("G",'G'),
-     Key("H",'H'), Key("J",'J'), Key("K",'K'), Key("L",'L'), None()},
-    {Mode("abc"), Key("Z",'Z'), Key("X",'X'), Key("C",'C'), Key("V",'V'),
-     Key("B",'B'), Key("N",'N'), Key("M",'M'), Del(), None()},
+    {Key("Q", 'Q'), Key("W", 'W'), Key("E", 'E'), Key("R", 'R'), Key("T", 'T'),
+     Key("Y", 'Y'), Key("U", 'U'), Key("I", 'I'), Key("O", 'O'), Key("P", 'P')},
+    {Key("A", 'A'), Key("S", 'S'), Key("D", 'D'), Key("F", 'F'), Key("G", 'G'),
+     Key("H", 'H'), Key("J", 'J'), Key("K", 'K'), Key("L", 'L'), None()},
+    {Mode("abc"), Key("Z", 'Z'), Key("X", 'X'), Key("C", 'C'), Key("V", 'V'),
+     Key("B", 'B'), Key("N", 'N'), Key("M", 'M'), Del(), None()},
 };
 constexpr KbCell kSym1Rows[3][kKbCols] = {
-    {Key("1",'1'), Key("2",'2'), Key("3",'3'), Key("4",'4'), Key("5",'5'),
-     Key("6",'6'), Key("7",'7'), Key("8",'8'), Key("9",'9'), Key("0",'0')},
-    {Key("!",'!'), Key("@",'@'), Key("#",'#'), Key("$",'$'), Key("%",'%'),
-     Key("^",'^'), Key("&",'&'), Key("*",'*'), Key("(",'('), Key(")",')')},
-    {Mode("S2"), Key("+",'+'), Key("-",'-'), Key("_",'_'), Key(":",':'),
-     Key(";",';'), Key(".",','), Key("/",'/'), Del(), None()},
+    {Key("1", '1'), Key("2", '2'), Key("3", '3'), Key("4", '4'), Key("5", '5'),
+     Key("6", '6'), Key("7", '7'), Key("8", '8'), Key("9", '9'), Key("0", '0')},
+    {Key("!", '!'), Key("@", '@'), Key("#", '#'), Key("$", '$'), Key("%", '%'),
+     Key("^", '^'), Key("&", '&'), Key("*", '*'), Key("(", '('), Key(")", ')')},
+    {Mode("S2"), Key("+", '+'), Key("-", '-'), Key("_", '_'), Key(":", ':'),
+     Key(";", ';'), Key(".", ','), Key("/", '/'), Del(), None()},
 };
 constexpr KbCell kSym2Rows[3][kKbCols] = {
-    {Key("=",'='), Key("<",'<'), Key(">",'>'), Key("[",'['), Key("]",']'),
-     Key("{",'{'), Key("}",'}'), None(), None(), None()},
-    {Key("\\",'\\'), Key("|",'|'), Key("`",'`'), Key("~",'~'), Key("'",'\''),
-     Key("\"",'\"'), None(), None(), None(), None()},
+    {Key("=", '='), Key("<", '<'), Key(">", '>'), Key("[", '['), Key("]", ']'),
+     Key("{", '{'), Key("}", '}'), None(), None(), None()},
+    {Key("\\", '\\'), Key("|", '|'), Key("`", '`'), Key("~", '~'), Key("'", '\''),
+     Key("\"", '"'), None(), None(), None(), None()},
     {Mode("abc"), None(), None(), None(), None(), None(), None(), None(),
      Del(), None()},
 };
@@ -189,11 +128,7 @@ constexpr KbCell kNavRow[kKbCols] = {
     Act(kActCancel, "CAN"), Act(kActCancel, "CAN"), None(),
 };
 
-// Editor state (keyboard is used for the Wi-Fi password only).
-KbMode g_kb_mode = KB_LOWER;
-int g_kb_sel = 0;        // linear index over selectable cells (row-major)
-char g_kb_text[65] = {};
-int g_kb_len = 0;
+// ---------- page + state (unchanged surface; BusUiState reads these) ----------
 
 enum class Page {
     Card,        // normal display (owned by the main loop)
@@ -216,7 +151,6 @@ void (*g_on_exit)() = nullptr;
 
 // Menu
 int g_menu_sel = 0;
-// Menu labels; item 2's label is dynamic (shows the flip state).
 constexpr const char* kMenuItems[] = {"WIFI SETUP", "BUS STOP",
                                       "FLIP DISPLAY", "EXIT"};
 constexpr int kMenuCount = 4;
@@ -247,10 +181,126 @@ char g_routes[12][8];
 int g_route_count = 0;
 int g_route_sel = 0;  // 0 = <BACK>, 1.. = g_routes[sel-1]
 
+// Keyboard state
+KbMode g_kb_mode = KB_LOWER;
+int g_kb_sel = 0;        // linear index over selectable cells (row-major)
+char g_kb_text[65] = {};
+int g_kb_len = 0;
+
 bool g_active = false;
+bool g_open_pending = false;  // BusUiOpenMenu queued an open event
 QueueHandle_t g_events = nullptr;
 
-// ---------- keyboard helpers ----------
+// ---------- LVGL widget caches (valid while their page is on screen) ----------
+
+lv_obj_t* g_scr = nullptr;
+
+// Menu rows
+lv_obj_t* g_menu_rows[kMenuCount] = {};
+lv_obj_t* g_menu_labels[kMenuCount] = {};
+// Wifi rows
+lv_obj_t* g_wifi_rows[kWifiRowsVisible] = {};
+lv_obj_t* g_wifi_ssids[kWifiRowsVisible] = {};
+lv_obj_t* g_wifi_rssis[kWifiRowsVisible] = {};
+// Keyboard cells
+lv_obj_t* g_kb_cells[kKbRows * kKbCols] = {};
+lv_obj_t* g_kb_labels[kKbRows * kKbCols] = {};
+lv_obj_t* g_kb_typed = nullptr;
+// Stop form
+lv_obj_t* g_form_stop_btn = nullptr;
+lv_obj_t* g_form_stop_lbl = nullptr;
+lv_obj_t* g_form_route_btn = nullptr;
+lv_obj_t* g_form_route_lbl = nullptr;
+lv_obj_t* g_form_ok_btn = nullptr;
+lv_obj_t* g_form_ok_lbl = nullptr;
+lv_obj_t* g_form_cancel_btn = nullptr;
+lv_obj_t* g_form_cancel_lbl = nullptr;
+lv_obj_t* g_form_name = nullptr;
+// Stop list rows
+lv_obj_t* g_stop_rows[kStopRowsVisible] = {};
+lv_obj_t* g_stop_codes[kStopRowsVisible] = {};
+lv_obj_t* g_stop_ens[kStopRowsVisible] = {};
+lv_obj_t* g_stop_cns[kStopRowsVisible] = {};
+// Route list rows
+lv_obj_t* g_route_rows[kRouteRowsVisible] = {};
+lv_obj_t* g_route_labels[kRouteRowsVisible] = {};
+
+// ---------- LVGL helpers ----------
+
+// Selection look: selected row = black bar with white text; keyboard cells
+// and form fields keep a 1px border so the unselected outline matches the
+// canvas UI.
+void SetSel(lv_obj_t* btn, lv_obj_t* lbl, bool sel, bool bordered) {
+    lv_obj_set_style_bg_color(btn,
+                              sel ? lv_color_black() : lv_color_white(), 0);
+    lv_obj_set_style_bg_opa(btn, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(btn, bordered ? 1 : 0, 0);
+    lv_obj_set_style_border_color(btn, lv_color_black(), 0);
+    lv_obj_set_style_text_color(lbl,
+                                sel ? lv_color_white() : lv_color_black(), 0);
+}
+
+lv_obj_t* MakeScreen() {
+    lv_obj_t* scr = lv_obj_create(NULL);
+    lv_obj_set_size(scr, kW, kH);
+    lv_obj_set_style_bg_color(scr, lv_color_white(), 0);
+    lv_obj_set_style_bg_opa(scr, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(scr, 0, 0);
+    lv_obj_clear_flag(scr, LV_OBJ_FLAG_SCROLLABLE);
+    return scr;
+}
+
+void StyleBar(lv_obj_t* obj) {
+    lv_obj_set_style_bg_color(obj, lv_color_black(), 0);
+    lv_obj_set_style_bg_opa(obj, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(obj, 0, 0);
+    lv_obj_set_style_radius(obj, 0, 0);
+    lv_obj_clear_flag(obj, LV_OBJ_FLAG_SCROLLABLE);
+}
+
+lv_obj_t* MakeHeader(lv_obj_t* scr, const char* title) {
+    lv_obj_t* bar = lv_obj_create(scr);
+    lv_obj_set_size(bar, kW, kHeaderH);
+    lv_obj_set_pos(bar, 0, 0);
+    StyleBar(bar);
+    lv_obj_t* lbl = lv_label_create(bar);
+    lv_label_set_text(lbl, title);
+    lv_obj_set_style_text_font(lbl, &font_asc32, 0);
+    lv_obj_set_style_text_color(lbl, lv_color_white(), 0);
+    lv_obj_align(lbl, LV_ALIGN_TOP_LEFT, 12, 4);
+    return bar;
+}
+
+lv_obj_t* MakeHint(lv_obj_t* scr, const char* text) {
+    lv_obj_t* lbl = lv_label_create(scr);
+    lv_label_set_text(lbl, text);
+    lv_obj_set_style_text_font(lbl, &font_asc16, 0);
+    lv_obj_set_style_text_color(lbl, lv_color_black(), 0);
+    lv_obj_align(lbl, LV_ALIGN_TOP_LEFT, 12, kHintY);
+    return lbl;
+}
+
+lv_obj_t* MakeLabel(lv_obj_t* parent, const char* text, const lv_font_t* font) {
+    lv_obj_t* lbl = lv_label_create(parent);
+    lv_label_set_text(lbl, text);
+    lv_obj_set_style_text_font(lbl, font, 0);
+    lv_obj_set_style_text_color(lbl, lv_color_black(), 0);
+    return lbl;
+}
+
+lv_obj_t* MakeRow(lv_obj_t* parent, int x, int y, int w, int h) {
+    lv_obj_t* btn = lv_button_create(parent);
+    lv_obj_set_size(btn, w, h);
+    lv_obj_set_pos(btn, x, y);
+    lv_obj_set_style_bg_color(btn, lv_color_white(), 0);
+    lv_obj_set_style_bg_opa(btn, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(btn, 0, 0);
+    lv_obj_set_style_radius(btn, 0, 0);
+    lv_obj_clear_flag(btn, LV_OBJ_FLAG_SCROLLABLE);
+    return btn;
+}
+
+// ---------- keyboard helpers (selection model unchanged) ----------
 
 const KbCell* ModeRows(KbMode mode) {
     switch (mode) {
@@ -318,327 +368,377 @@ void CycleMode() {
     }
 }
 
-// ---------- rendering ----------
+// ---------- page builders + updaters ----------
 
-void Header(const char* title) {
-    auto& c = BusDisplayCanvas();
-    c.Clear();
-    c.FillRect(0, 0, kW, kHeaderH, true);
-    c.Text(12, 12, title, 2, true);
-}
+void ShowPage(Page page);
 
-void Hint(const char* text) {
-    BusDisplayCanvas().Text(12, 284, text, 1, false);
-}
-
-void PaintMenu(bool full) {
-    auto& c = BusDisplayCanvas();
-    Header("SETTINGS");
+void BuildMenu() {
+    g_scr = MakeScreen();
+    MakeHeader(g_scr, "SETTINGS");
     for (int i = 0; i < kMenuCount; i++) {
-        const int y = 72 + i * 56;
-        if (i == kMenuFlip) {
-            char label[16];
-            std::snprintf(label, sizeof(label), "FLIP: %s",
-                          BusDisplayGetFlip() ? "ON" : "OFF");
-            c.Text(60, y, label, 3, i == g_menu_sel);
-        } else {
-            c.Text(60, y, kMenuItems[i], 3, i == g_menu_sel);
-        }
-        if (i == g_menu_sel) {
-            c.Text(24, y, ">", 3, false);
-        }
+        g_menu_rows[i] = MakeRow(g_scr, 0, 48 + i * 56, kW, 56);
+        g_menu_labels[i] = MakeLabel(g_menu_rows[i], kMenuItems[i], &font_asc48);
+        lv_obj_align(g_menu_labels[i], LV_ALIGN_TOP_LEFT, 48, 4);
     }
-    Hint("OK=open  HOLD OK=exit");
-    if (full) BusDisplayPaint(); else BusDisplayPaintRows(kHeaderH, 300);
+    MakeHint(g_scr, "OK=open  HOLD OK=exit");
+    // The flip item's label is dynamic.
+    char label[16];
+    std::snprintf(label, sizeof(label), "FLIP: %s",
+                  BusDisplayGetFlip() ? "ON" : "OFF");
+    lv_label_set_text(g_menu_labels[kMenuFlip], label);
 }
 
-// WiFi list: compact 20px rows in the 12px u8g2 font — 12 networks per screen.
-constexpr int kWifiRowH = 20;
-constexpr int kWifiRowsVisible = 12;
+void UpdateMenu() {
+    for (int i = 0; i < kMenuCount; i++) {
+        SetSel(g_menu_rows[i], g_menu_labels[i], i == g_menu_sel, false);
+    }
+}
 
-void PaintWifiList(bool full) {
-    auto& c = BusDisplayCanvas();
-    Header("WIFI SETUP");
+void BuildWifiScanning() {
+    g_scr = MakeScreen();
+    MakeHeader(g_scr, "WIFI SETUP");
+    lv_obj_t* lbl = MakeLabel(g_scr, "SCANNING...", &font_asc32);
+    lv_obj_align(lbl, LV_ALIGN_CENTER, 0, 0);
+}
+
+void BuildWifiList() {
+    g_scr = MakeScreen();
+    MakeHeader(g_scr, "WIFI SETUP");
     if (g_ap_count == 0) {
-        c.TextCentered(140, "NO NETWORKS FOUND", 2, false);
-        Hint("HOLD OK=back");
-        BusDisplayPaint();
+        lv_obj_t* lbl = MakeLabel(g_scr, "NO NETWORKS FOUND", &font_asc32);
+        lv_obj_align(lbl, LV_ALIGN_CENTER, 0, 0);
+        MakeHint(g_scr, "HOLD OK=back");
         return;
     }
-    int first = g_wifi_sel - (kWifiRowsVisible - 1);
-    if (first < 0) first = 0;
-    if (g_ap_count > kWifiRowsVisible && first > g_ap_count - kWifiRowsVisible) {
-        first = g_ap_count - kWifiRowsVisible;
+    for (int row = 0; row < kWifiRowsVisible; row++) {
+        g_wifi_rows[row] = MakeRow(g_scr, 0, kListY0 + row * kWifiRowH, kW,
+                                   kWifiRowH);
+        g_wifi_ssids[row] = MakeLabel(g_wifi_rows[row], "", &font_cjk12);
+        lv_label_set_long_mode(g_wifi_ssids[row], LV_LABEL_LONG_MODE_DOTS);
+        lv_obj_align(g_wifi_ssids[row], LV_ALIGN_TOP_LEFT, 12, 4);
+        g_wifi_rssis[row] = MakeLabel(g_wifi_rows[row], "", &font_cjk12);
+        lv_obj_align(g_wifi_rssis[row], LV_ALIGN_TOP_RIGHT, -12, 4);
     }
-    for (int row = 0; row < kWifiRowsVisible && first + row < g_ap_count;
-         row++) {
-        const int idx = first + row;
-        const BusWifiAp& ap = g_aps[idx];
-        const int y = kListY0 + row * kWifiRowH;
-        const int y_base = y + 14;
-        const bool inv = idx == g_wifi_sel;
-        if (inv) {
-            c.FillRect(0, y, kW, kWifiRowH, true);
+    MakeHint(g_scr, "OK=select  HOLD OK=back");
+}
+
+void UpdateWifiList() {
+    if (g_ap_count == 0) return;
+    int first = 0;
+    if (g_ap_count > kWifiRowsVisible) {
+        first = g_wifi_sel - (kWifiRowsVisible - 1);
+        if (first < 0) first = 0;
+        if (first > g_ap_count - kWifiRowsVisible) {
+            first = g_ap_count - kWifiRowsVisible;
         }
-        // RSSI pinned to the right edge; SSID gets the rest, truncated
-        // with a ".." marker when it does not fit. All 12px u8g2 text.
+    }
+    for (int row = 0; row < kWifiRowsVisible; row++) {
+        const int idx = first + row;
+        if (idx >= g_ap_count) {
+            lv_obj_add_flag(g_wifi_rows[row], LV_OBJ_FLAG_HIDDEN);
+            continue;
+        }
+        lv_obj_clear_flag(g_wifi_rows[row], LV_OBJ_FLAG_HIDDEN);
+        const BusWifiAp& ap = g_aps[idx];
+        lv_label_set_text(g_wifi_ssids[row], ap.ssid);
         char rssi[8];
         std::snprintf(rssi, sizeof(rssi), "%d", ap.rssi);
-        const int rssi_w = u8g2font::TextWidth(kFont, rssi);
-        const int rx = kW - 12 - rssi_w;
-        const int max_w = rx - 44;
-        const int end = TextSmall12(12, y_base, ap.ssid, max_w, inv);
-        if (ap.ssid[0] != '\0' && end >= max_w) {
-            TextSmall12(rx - 40, y_base, "..", rx - 40 + 12, inv);
-        }
-        TextSmall12(rx, y_base, rssi, kW, inv);
+        lv_label_set_text(g_wifi_rssis[row], rssi);
+        // SSID gets everything up to 40px before the right-pinned RSSI.
+        lv_obj_update_layout(g_wifi_rssis[row]);
+        const int rw = static_cast<int>(lv_obj_get_width(g_wifi_rssis[row]));
+        lv_obj_set_width(g_wifi_ssids[row], kW - 12 - 40 - rw - 12);
+        SetSel(g_wifi_rows[row], g_wifi_ssids[row], idx == g_wifi_sel, false);
     }
-    Hint("OK=select  HOLD OK=back");
-    if (full) BusDisplayPaint(); else BusDisplayPaintRows(kListY0, kListY1);
 }
 
-void DrawKbCell(int row, int col, bool selected) {
-    auto& c = BusDisplayCanvas();
-    const KbCell* cell = CellAt(row, col);
-    if (cell->action == kActNone) {
-        return;
+void BuildPassEdit() {
+    g_scr = MakeScreen();
+    MakeHeader(g_scr, "WIFI PASSWORD");
+    lv_obj_t* for_lbl = MakeLabel(g_scr, "FOR:", &font_asc16);
+    lv_obj_align(for_lbl, LV_ALIGN_TOP_LEFT, 12, 44);
+    lv_obj_t* ssid = MakeLabel(g_scr, g_chosen_ssid, &font_cjk12);
+    lv_obj_set_width(ssid, kW - 44 - 12);
+    lv_label_set_long_mode(ssid, LV_LABEL_LONG_MODE_WRAP);
+    lv_obj_align(ssid, LV_ALIGN_TOP_LEFT, 44, 44);
+
+    for (int r = 0; r < kKbRows; r++) {
+        for (int c = 0; c < kKbCols; c++) {
+            const int i = r * kKbCols + c;
+            g_kb_cells[i] = MakeRow(g_scr, kKbX0 + c * kKbCellW,
+                                    kKbY0 + r * kKbPitchY, kKbCellW - 2,
+                                    kKbCellH);
+            g_kb_labels[i] = MakeLabel(g_kb_cells[i], "", &font_asc32);
+            lv_obj_align(g_kb_labels[i], LV_ALIGN_CENTER, 0, 0);
+        }
     }
-    const int x = kKbX0 + col * kKbCellW;
-    const int y = kKbY0 + row * kKbPitchY;
-    const int bw = kKbCellW - 2;
-    if (selected) {
-        c.FillRect(x, y, bw, kKbCellH, true);
-    } else {
-        c.Rect(x, y, bw, kKbCellH, true);
-    }
-    // Center the label. Multi-char labels render at scale 1 so "CAN",
-    // "SPC", "DEL" and mode keys fit inside a 30px cell with breathing
-    // room; single characters stay at scale 2.
-    const int scale = c.TextWidth(cell->label, 2) > bw - 6 ? 1 : 2;
-    const int lw = c.TextWidth(cell->label, scale);
-    const int tx = x + (bw - lw) / 2;
-    const int ty = y + (kKbCellH - (scale == 2 ? 16 : 8)) / 2;
-    c.Text(tx, ty, cell->label, scale, selected);
+    g_kb_typed = MakeLabel(g_scr, "", &font_asc32);
+    lv_obj_set_width(g_kb_typed, kW - 24);
+    lv_label_set_long_mode(g_kb_typed, LV_LABEL_LONG_MODE_CLIP);
+    lv_obj_align(g_kb_typed, LV_ALIGN_TOP_LEFT, 12, 246);
+    MakeHint(g_scr, "UP/DOWN=move  OK=pick  HOLD OK=done");
 }
 
-void PaintKbPage(bool full) {
-    auto& c = BusDisplayCanvas();
-    Header("WIFI PASSWORD");
-
-    // Full network name (ASCII + CJK), wrapped under the header.
-    c.Text(12, 44, "FOR:", 1, false);
-    int nx = 44;
-    int ny = 44;
-    const char* s = g_chosen_ssid;
-    int i = 0;
-    while (s[i] != '\0') {
-        int len = 0;
-        const int cp = DecodeCp(s + i, &len);
-        const int w = cp < 0x80 ? 8 : 16;
-        if (nx + w > kW - 12) {
-            nx = 44;
-            ny += 14;
-            if (ny > 70) break;  // two lines is enough; the rest is clipped
-        }
-        if (cp < 0x80) {
-            char buf[2] = {s[i], '\0'};
-            c.Text(nx, ny, buf, 1, false);
-            nx += 8;
-        } else {
-            TextUtf8Small(nx, ny, s + i, nx + 16);
-            nx += 16;
-        }
-        i += len;
-    }
-
+void UpdatePassEdit() {
     int sr, sc;
     SelToCell(g_kb_sel, &sr, &sc);
     for (int r = 0; r < kKbRows; r++) {
-        for (int col = 0; col < kKbCols; col++) {
-            if (CellSelectable(CellAt(r, col))) {
-                DrawKbCell(r, col, r == sr && col == sc);
+        for (int c = 0; c < kKbCols; c++) {
+            const int i = r * kKbCols + c;
+            const KbCell* cell = CellAt(r, c);
+            if (!CellSelectable(cell)) {
+                lv_obj_add_flag(g_kb_cells[i], LV_OBJ_FLAG_HIDDEN);
+                continue;
             }
+            lv_obj_clear_flag(g_kb_cells[i], LV_OBJ_FLAG_HIDDEN);
+            lv_label_set_text(g_kb_labels[i], cell->label);
+            // Single characters render big; multi-char labels stay small so
+            // "DEL"/"SPC"/"CAN"/mode keys fit the 30px cell.
+            const bool single = cell->label[0] != '\0' && cell->label[1] == '\0';
+            lv_obj_set_style_text_font(g_kb_labels[i],
+                                       single ? &font_asc32 : &font_asc16, 0);
+            SetSel(g_kb_cells[i], g_kb_labels[i], r == sr && c == sc, true);
         }
     }
-
-    // Typed text (plain, so it can be checked) with a cursor underscore.
+    // Typed text: the tail that fits, with a cursor underscore.
     char line[32];
     const int show = 24;
     const int start = g_kb_len > show ? g_kb_len - show : 0;
     std::snprintf(line, sizeof(line), "%.*s_", g_kb_len - start,
                   g_kb_text + start);
-    c.Text(12, 246, line, 2, false);
-    Hint("UP/DOWN=move  OK=pick  HOLD OK=done");
-    if (full) BusDisplayPaint(); else BusDisplayPaintRows(kHeaderH, 300);
+    lv_label_set_text(g_kb_typed, line);
 }
 
-// ---------- stop form (dropdowns + OK / CANCEL) ----------
+void BuildStopForm() {
+    g_scr = MakeScreen();
+    MakeHeader(g_scr, "BUS STOP");
+    lv_obj_t* stop_lbl = MakeLabel(g_scr, "STOP", &font_asc32);
+    lv_obj_align(stop_lbl, LV_ALIGN_TOP_LEFT, 16, 54);
+    g_form_stop_btn = MakeRow(g_scr, 130, 48, 140, 36);
+    g_form_stop_lbl = MakeLabel(g_form_stop_btn, "", &font_asc32);
+    lv_obj_align(g_form_stop_lbl, LV_ALIGN_TOP_LEFT, 12, 2);
+    lv_obj_t* stop_v = MakeLabel(g_scr, "v", &font_asc32);
+    lv_obj_align(stop_v, LV_ALIGN_TOP_LEFT, 278, 54);
 
-void PaintStopForm(bool full) {
-    auto& c = BusDisplayCanvas();
-    Header("BUS STOP");
+    lv_obj_t* route_lbl = MakeLabel(g_scr, "ROUTE", &font_asc32);
+    lv_obj_align(route_lbl, LV_ALIGN_TOP_LEFT, 16, 102);
+    g_form_route_btn = MakeRow(g_scr, 130, 96, 140, 36);
+    g_form_route_lbl = MakeLabel(g_form_route_btn, "", &font_asc32);
+    lv_obj_align(g_form_route_lbl, LV_ALIGN_TOP_LEFT, 12, 2);
+    lv_obj_t* route_v = MakeLabel(g_scr, "v", &font_asc32);
+    lv_obj_align(route_v, LV_ALIGN_TOP_LEFT, 278, 102);
 
-    const bool stop_sel = g_form_sel == kFormItemStop;
-    const bool route_sel = g_form_sel == kFormItemRoute;
+    lv_obj_t* name_lbl = MakeLabel(g_scr, "NAME:", &font_asc16);
+    lv_obj_align(name_lbl, LV_ALIGN_TOP_LEFT, 16, 146);
+    g_form_name = MakeLabel(g_scr, "", &font_cjk12);
+    lv_obj_set_width(g_form_name, kW - 60 - 8);
+    lv_label_set_long_mode(g_form_name, LV_LABEL_LONG_MODE_DOTS);
+    lv_obj_align(g_form_name, LV_ALIGN_TOP_LEFT, 60, 142);
 
-    // STOP field
-    c.Text(16, 54, "STOP", 2, false);
-    if (stop_sel) {
-        c.FillRect(130, 48, 140, 36, true);
-    } else {
-        c.Rect(130, 48, 140, 36, true);
-    }
-    c.Text(142, 54, g_config->stop[0] ? g_config->stop : "--", 2, stop_sel);
-    c.Text(278, 54, "v", 2, false);
+    g_form_ok_btn = MakeRow(g_scr, 60, 196, 110, 44);
+    g_form_ok_lbl = MakeLabel(g_form_ok_btn, "OK", &font_asc32);
+    lv_obj_align(g_form_ok_lbl, LV_ALIGN_CENTER, 0, 0);
+    g_form_cancel_btn = MakeRow(g_scr, 200, 196, 150, 44);
+    g_form_cancel_lbl = MakeLabel(g_form_cancel_btn, "CANCEL", &font_asc16);
+    lv_obj_align(g_form_cancel_lbl, LV_ALIGN_CENTER, 0, 0);
+    MakeHint(g_scr, "UP/DOWN=field  OK=open/act");
+}
 
-    // ROUTE field
-    c.Text(16, 102, "ROUTE", 2, false);
-    if (route_sel) {
-        c.FillRect(130, 96, 140, 36, true);
-    } else {
-        c.Rect(130, 96, 140, 36, true);
-    }
-    c.Text(142, 102, g_form_route[0] ? g_form_route : "--", 2, route_sel);
-    c.Text(278, 102, "v", 2, false);
-
-    // Chinese name of the chosen stop.
+void UpdateStopForm() {
+    lv_label_set_text(g_form_stop_lbl,
+                      g_config->stop[0] ? g_config->stop : "--");
+    lv_label_set_text(g_form_route_lbl,
+                      g_form_route[0] ? g_form_route : "--");
+    SetSel(g_form_stop_btn, g_form_stop_lbl, g_form_sel == kFormItemStop, true);
+    SetSel(g_form_route_btn, g_form_route_lbl,
+           g_form_sel == kFormItemRoute, true);
+    SetSel(g_form_ok_btn, g_form_ok_lbl, g_form_sel == kFormItemOk, true);
+    SetSel(g_form_cancel_btn, g_form_cancel_lbl,
+           g_form_sel == kFormItemCancel, true);
+    // Chinese + English name of the chosen stop.
+    char line[180] = "";
     for (int i = 0; i < g_stop_count; i++) {
         const auto& st = bus_stops::kStops[g_stop_order[i]];
         if (std::strcmp(st.code, g_config->stop) == 0) {
-            c.Text(16, 146, "NAME:", 1, false);
-            char line[180];
-            std::snprintf(line, sizeof(line), "%s / %s", st.nameEn,
-                          st.nameCn);
-            TextSmall12(60, 152, line, kW - 8, false);
+            std::snprintf(line, sizeof(line), "%s / %s", st.nameEn, st.nameCn);
             break;
         }
     }
-
-    // OK / CANCEL buttons
-    const bool ok_sel = g_form_sel == kFormItemOk;
-    const bool can_sel = g_form_sel == kFormItemCancel;
-    if (ok_sel) {
-        c.FillRect(60, 196, 110, 44, true);
-    } else {
-        c.Rect(60, 196, 110, 44, true);
-    }
-    c.Text(60 + (110 - c.TextWidth("OK", 2)) / 2, 202, "OK", 2, ok_sel);
-    if (can_sel) {
-        c.FillRect(200, 196, 150, 44, true);
-    } else {
-        c.Rect(200, 196, 150, 44, true);
-    }
-    c.Text(200 + (150 - c.TextWidth("CANCEL", 1)) / 2, 214, "CANCEL", 1,
-           can_sel);
-
-    Hint("UP/DOWN=field  OK=open/act");
-    if (full) BusDisplayPaint(); else BusDisplayPaintRows(kHeaderH, 300);
+    lv_label_set_text(g_form_name, line);
 }
 
-void PaintStopList(bool full) {
-    auto& c = BusDisplayCanvas();
-    Header("PICK STOP");
-    const int total = g_stop_count + 1;  // + <BACK>
-    int first = g_stop_sel - (kStopRowsVisible - 1);
-    if (first < 0) first = 0;
-    if (total > kStopRowsVisible && first > total - kStopRowsVisible) {
-        first = total - kStopRowsVisible;
+void BuildStopList() {
+    g_scr = MakeScreen();
+    MakeHeader(g_scr, "PICK STOP");
+    for (int row = 0; row < kStopRowsVisible; row++) {
+        g_stop_rows[row] = MakeRow(g_scr, 0, kListY0 + row * kStopRowH, kW,
+                                   kStopRowH);
+        g_stop_codes[row] = MakeLabel(g_stop_rows[row], "", &font_cjk12);
+        lv_obj_align(g_stop_codes[row], LV_ALIGN_TOP_LEFT, 4, 0);
+        g_stop_ens[row] = MakeLabel(g_stop_rows[row], "", &font_cjk12);
+        lv_label_set_long_mode(g_stop_ens[row], LV_LABEL_LONG_MODE_DOTS);
+        lv_obj_align(g_stop_ens[row], LV_ALIGN_TOP_LEFT, 44, 0);
+        g_stop_cns[row] = MakeLabel(g_stop_rows[row], "", &font_cjk12);
+        lv_obj_align(g_stop_cns[row], LV_ALIGN_TOP_RIGHT, -6, 0);
     }
-    for (int row = 0; row < kStopRowsVisible && first + row < total; row++) {
+    MakeHint(g_scr, "OK=pick  HOLD OK=back");
+}
+
+void UpdateStopList() {
+    const int total = g_stop_count + 1;  // + <BACK>
+    int first = 0;
+    if (total > kStopRowsVisible) {
+        first = g_stop_sel - (kStopRowsVisible - 1);
+        if (first < 0) first = 0;
+        if (first > total - kStopRowsVisible) first = total - kStopRowsVisible;
+    }
+    for (int row = 0; row < kStopRowsVisible; row++) {
         const int idx = first + row;
-        const int y = kListY0 + row * kStopRowH;
-        const int y_base = y + kFontAscent;
-        const bool sel = idx == g_stop_sel;
-        if (sel) {
-            c.FillRect(0, y, kW, kStopRowH, true);
-        }
-        if (idx == 0) {
-            TextSmall12(12, y_base, "<BACK>", kW - 12, sel);
+        if (idx >= total) {
+            lv_obj_add_flag(g_stop_rows[row], LV_OBJ_FLAG_HIDDEN);
             continue;
         }
-        const auto& st = bus_stops::kStops[g_stop_order[idx - 1]];
-        // One line: code, English name, Chinese name (12px).
-        TextSmall12(4, y_base, st.code, 44, sel);
-        const int w_cn = u8g2font::TextWidth(kFont, st.nameCn);
-        const int cn_x = kW - 6 - w_cn;
-        if (cn_x > 44 + 8) {
-            // English between the code and the right-aligned Chinese name.
-            int max_en = cn_x - 8;
-            const int w_en = u8g2font::TextWidth(kFont, st.nameEn);
-            if (44 + w_en <= max_en) {
-                TextSmall12(44, y_base, st.nameEn, max_en, sel);
-            } else {
-                // Truncate with a ".." marker.
-                char buf[80];
-                int n = 0;
-                while (st.nameEn[n] != '\0' && n < 76) {
-                    buf[n] = st.nameEn[n];
-                    buf[n + 1] = '\0';
-                    if (44 + u8g2font::TextWidth(kFont, buf) + 12 > max_en) {
-                        break;
-                    }
-                    n++;
-                }
-                buf[n] = '\0';
-                std::snprintf(buf + n, sizeof(buf) - n, "..");
-                TextSmall12(44, y_base, buf, max_en, sel);
-            }
+        lv_obj_clear_flag(g_stop_rows[row], LV_OBJ_FLAG_HIDDEN);
+        const bool sel = idx == g_stop_sel;
+        if (idx == 0) {
+            lv_label_set_text(g_stop_codes[row], "<BACK>");
+            lv_obj_align(g_stop_codes[row], LV_ALIGN_TOP_LEFT, 12, 0);
+            lv_obj_add_flag(g_stop_ens[row], LV_OBJ_FLAG_HIDDEN);
+            lv_obj_add_flag(g_stop_cns[row], LV_OBJ_FLAG_HIDDEN);
+        } else {
+            const auto& st = bus_stops::kStops[g_stop_order[idx - 1]];
+            lv_label_set_text(g_stop_codes[row], st.code);
+            lv_obj_align(g_stop_codes[row], LV_ALIGN_TOP_LEFT, 4, 0);
+            lv_obj_clear_flag(g_stop_ens[row], LV_OBJ_FLAG_HIDDEN);
+            lv_obj_clear_flag(g_stop_cns[row], LV_OBJ_FLAG_HIDDEN);
+            lv_label_set_text(g_stop_ens[row], st.nameEn);
+            lv_label_set_text(g_stop_cns[row], st.nameCn);
+            // Right-pinned Chinese name; English fills what's left.
+            lv_obj_update_layout(g_stop_cns[row]);
+            const int cn_w = static_cast<int>(lv_obj_get_width(g_stop_cns[row]));
+            const int cn_x = kW - 6 - cn_w;
+            lv_obj_set_width(g_stop_ens[row],
+                             cn_x > 44 + 8 ? cn_x - 8 - 44 : 0);
         }
-        TextSmall12(cn_x, y_base, st.nameCn, kW - 6, sel);
+        SetSel(g_stop_rows[row], g_stop_codes[row], sel, false);
+        if (idx > 0) {
+            lv_obj_set_style_text_color(g_stop_ens[row],
+                                        sel ? lv_color_white() : lv_color_black(),
+                                        0);
+            lv_obj_set_style_text_color(g_stop_cns[row],
+                                        sel ? lv_color_white() : lv_color_black(),
+                                        0);
+        }
     }
-    Hint("OK=pick  HOLD OK=back");
-    if (full) BusDisplayPaint(); else BusDisplayPaintRows(kListY0, 300);
 }
 
-void PaintRouteList(bool full) {
-    auto& c = BusDisplayCanvas();
-    Header("PICK ROUTE");
+void BuildRouteList() {
+    g_scr = MakeScreen();
+    MakeHeader(g_scr, "PICK ROUTE");
     char sub[48];
     std::snprintf(sub, sizeof(sub), "ROUTES AT %s", g_config->stop);
-    c.Text(12, kHeaderH + 4, sub, 1, false);
-    const int total = g_route_count + 1;  // + <BACK>
-    int first = g_route_sel - (kRowsVisible - 1);
-    if (first < 0) first = 0;
-    if (total > kRowsVisible && first > total - kRowsVisible) {
-        first = total - kRowsVisible;
+    lv_obj_t* sub_lbl = MakeLabel(g_scr, sub, &font_asc16);
+    lv_obj_align(sub_lbl, LV_ALIGN_TOP_LEFT, 12, 42);
+    for (int row = 0; row < kRouteRowsVisible; row++) {
+        g_route_rows[row] = MakeRow(g_scr, 0, kRouteY0 + row * kRouteRowH, kW,
+                                    kRouteRowH);
+        g_route_labels[row] = MakeLabel(g_route_rows[row], "", &font_asc32);
+        lv_obj_align(g_route_labels[row], LV_ALIGN_TOP_LEFT, 24, 0);
     }
-    for (int i = first; i < total; i++) {
-        const int row = i - first;
-        if (row >= kRowsVisible) break;
-        const int y = kListY0 + 24 + row * kRowH;
-        const bool sel = i == g_route_sel;
-        if (i == 0) {
-            c.Text(12, y, "<BACK>", 2, sel);
-        } else {
-            c.Text(24, y, g_routes[i - 1], 2, sel);
+    MakeHint(g_scr, "OK=pick  HOLD OK=back");
+}
+
+void UpdateRouteList() {
+    const int total = g_route_count + 1;  // + <BACK>
+    int first = 0;
+    if (total > kRouteRowsVisible) {
+        first = g_route_sel - (kRouteRowsVisible - 1);
+        if (first < 0) first = 0;
+        if (first > total - kRouteRowsVisible) {
+            first = total - kRouteRowsVisible;
         }
     }
-    Hint("OK=pick  HOLD OK=back");
-    if (full) BusDisplayPaint(); else BusDisplayPaintRows(kListY0, 300);
+    for (int row = 0; row < kRouteRowsVisible; row++) {
+        const int idx = first + row;
+        if (idx >= total) {
+            lv_obj_add_flag(g_route_rows[row], LV_OBJ_FLAG_HIDDEN);
+            continue;
+        }
+        lv_obj_clear_flag(g_route_rows[row], LV_OBJ_FLAG_HIDDEN);
+        if (idx == 0) {
+            lv_label_set_text(g_route_labels[row], "<BACK>");
+            lv_obj_align(g_route_labels[row], LV_ALIGN_TOP_LEFT, 12, 0);
+        } else {
+            lv_label_set_text(g_route_labels[row], g_routes[idx - 1]);
+            lv_obj_align(g_route_labels[row], LV_ALIGN_TOP_LEFT, 24, 0);
+        }
+        SetSel(g_route_rows[row], g_route_labels[row], idx == g_route_sel,
+               false);
+    }
+}
+
+void BuildMessage() {
+    g_scr = MakeScreen();
+    MakeHeader(g_scr, "NOTE4 BUS");
+    lv_obj_t* lbl = MakeLabel(g_scr, g_msg, &font_asc32);
+    lv_obj_align(lbl, LV_ALIGN_CENTER, 0, 0);
+}
+
+void ShowPage(Page page) {
+    g_page = page;
+    if (g_scr != nullptr) {
+        lv_obj_delete(g_scr);
+        g_scr = nullptr;
+    }
+    switch (page) {
+        case Page::Menu:
+            BuildMenu();
+            UpdateMenu();
+            break;
+        case Page::WifiList:
+            BuildWifiList();
+            UpdateWifiList();
+            break;
+        case Page::PassEdit:
+            BuildPassEdit();
+            UpdatePassEdit();
+            break;
+        case Page::StopForm:
+            BuildStopForm();
+            UpdateStopForm();
+            break;
+        case Page::StopList:
+            BuildStopList();
+            UpdateStopList();
+            break;
+        case Page::RouteList:
+            BuildRouteList();
+            UpdateRouteList();
+            break;
+        case Page::Message:
+            BuildMessage();
+            break;
+        default:
+            BuildMenu();
+            UpdateMenu();
+            break;
+    }
+    lv_screen_load(g_scr);
+    // Render + push now: transient pages (messages, scans) must be visible
+    // before the UI task blocks again, and SaveAndReboot needs the message
+    // on the panel before the restart.
+    lv_timer_handler();
+}
+
+void RestoreAfterMessage() {
+    ShowPage(g_msg_back);
 }
 
 void ShowMessage(const char* text, Page back, int ms) {
     std::snprintf(g_msg, sizeof(g_msg), "%s", text);
     g_msg_back = back;
     g_msg_until = xTaskGetTickCount() + pdMS_TO_TICKS(ms);
-    g_page = Page::Message;
-    auto& c = BusDisplayCanvas();
-    Header("NOTE4 BUS");
-    c.TextCentered(150, g_msg, 2, false);
-    BusDisplayPaint();
-}
-
-void RestoreAfterMessage() {
-    g_page = g_msg_back;
-    switch (g_page) {
-        case Page::Menu: PaintMenu(true); break;
-        case Page::WifiList: PaintWifiList(false); break;
-        case Page::PassEdit: PaintKbPage(false); break;
-        case Page::StopForm: PaintStopForm(false); break;
-        case Page::StopList: PaintStopList(false); break;
-        case Page::RouteList: PaintRouteList(false); break;
-        default: PaintMenu(true); break;
-    }
+    ShowPage(Page::Message);
 }
 
 // ---------- actions ----------
@@ -697,11 +797,29 @@ void SortStopOrder() {
 }
 
 void StartWifiList() {
-    Header("WIFI SETUP");
-    BusDisplayCanvas().TextCentered(140, "SCANNING...", 2, false);
-    BusDisplayPaint();
+    // Show the scanning page (flushed by ShowPage), then block on the scan.
+    g_page = Page::WifiList;
+    if (g_scr != nullptr) {
+        lv_obj_delete(g_scr);
+        g_scr = nullptr;
+    }
+    BuildWifiScanning();
+    lv_screen_load(g_scr);
+    lv_timer_handler();
     int count = 0;
-    const esp_err_t err = BusWifiScan(g_aps, 15, &count);
+    // A connect in flight (flaky Wi-Fi) blocks esp_wifi_scan_start with
+    // ESP_ERR_WIFI_STATE; retry a few times before giving up.
+    esp_err_t err = ESP_FAIL;
+    for (int attempt = 0; attempt < 3; attempt++) {
+        err = BusWifiScan(g_aps, 15, &count);
+        if (err == ESP_OK) {
+            break;
+        }
+        if (err != ESP_ERR_WIFI_STATE) {
+            break;
+        }
+        vTaskDelay(pdMS_TO_TICKS(800));
+    }
     if (err != ESP_OK) {
         ESP_LOGW(kTag, "scan failed: %s", esp_err_to_name(err));
         ShowMessage("SCAN FAILED - BUSY", Page::Menu, 1800);
@@ -715,8 +833,7 @@ void StartWifiList() {
             break;
         }
     }
-    g_page = Page::WifiList;
-    PaintWifiList(true);
+    ShowPage(Page::WifiList);
 }
 
 void StartPassEdit() {
@@ -726,21 +843,22 @@ void StartPassEdit() {
     g_kb_text[0] = '\0';
     g_kb_mode = KB_LOWER;
     g_kb_sel = 0;
-    g_page = Page::PassEdit;
-    PaintKbPage(true);
+    ShowPage(Page::PassEdit);
 }
 
 void StartStopForm() {
     g_form_sel = kFormItemStop;
     std::snprintf(g_form_route, sizeof(g_form_route), "%.7s", g_config->route);
-    g_page = Page::StopForm;
-    PaintStopForm(true);
+    ShowPage(Page::StopForm);
 }
 
 void ExitToCard() {
     g_page = Page::Card;
     g_active = false;
     ESP_LOGI(kTag, "UI closed");
+    // The LVGL screen stays loaded (nothing invalidates it, so nothing
+    // flushes); the next ShowPage replaces it. The main loop repaints the
+    // card through the canvas, which is independent of the LVGL buffer.
     if (g_on_exit != nullptr) {
         g_on_exit();
     }
@@ -799,13 +917,12 @@ void KbActivate() {
             KbSubmit();
             return;  // submit may have changed the page
         case kActCancel:
-            g_page = Page::WifiList;
-            PaintWifiList(true);
+            ShowPage(Page::WifiList);
             return;
         default:
             break;
     }
-    PaintKbPage(false);
+    UpdatePassEdit();
 }
 
 void OpenStopList() {
@@ -818,8 +935,7 @@ void OpenStopList() {
             break;
         }
     }
-    g_page = Page::StopList;
-    PaintStopList(true);
+    ShowPage(Page::StopList);
 }
 
 void OpenRouteList() {
@@ -834,8 +950,7 @@ void OpenRouteList() {
             break;
         }
     }
-    g_page = Page::RouteList;
-    PaintRouteList(true);
+    ShowPage(Page::RouteList);
 }
 
 void StopFormActivate() {
@@ -865,8 +980,7 @@ void StopFormActivate() {
             SaveAndReboot("stop/route");
             break;
         case kFormItemCancel:
-            g_page = Page::Menu;
-            PaintMenu(true);
+            ShowPage(Page::Menu);
             break;
         default:
             break;
@@ -886,10 +1000,10 @@ void HandleEvent(BusKeyEvent ev) {
     switch (g_page) {
         case Page::Card:
             if (ev.key == kKeyOk && ev.type == kPressLong) {
+                g_open_pending = false;
                 g_active = true;
                 g_menu_sel = 0;
-                g_page = Page::Menu;
-                PaintMenu(true);
+                ShowPage(Page::Menu);
             }
             break;
 
@@ -904,11 +1018,11 @@ void HandleEvent(BusKeyEvent ev) {
             switch (ev.key) {
                 case kKeyUp:
                     g_menu_sel = (g_menu_sel + kMenuCount - 1) % kMenuCount;
-                    PaintMenu(false);
+                    UpdateMenu();
                     break;
                 case kKeyDown:
                     g_menu_sel = (g_menu_sel + 1) % kMenuCount;
-                    PaintMenu(false);
+                    UpdateMenu();
                     break;
                 case kKeyOk:
                     if (g_menu_sel == 0) {
@@ -916,11 +1030,13 @@ void HandleEvent(BusKeyEvent ev) {
                     } else if (g_menu_sel == 1) {
                         StartStopForm();
                     } else if (g_menu_sel == kMenuFlip) {
-                        // Toggle + save immediately; repaints rotated.
+                        // Toggle + save immediately; the rebuilt screen
+                        // flushes rotated.
                         g_config->flip = g_config->flip ? 0 : 1;
                         BusDisplaySetFlip(g_config->flip != 0);
+                        EpdLvglSetFlip(g_config->flip != 0);
                         BusConfigSave(*g_config);
-                        PaintMenu(true);
+                        ShowPage(Page::Menu);
                     } else {
                         ExitToCard();
                     }
@@ -930,18 +1046,17 @@ void HandleEvent(BusKeyEvent ev) {
 
         case Page::WifiList:
             if (ev.key == kKeyOk && ev.type == kPressLong) {
-                g_page = Page::Menu;
-                PaintMenu(true);
+                ShowPage(Page::Menu);
                 break;
             }
             if (ev.type == kPressClick && g_ap_count > 0) {
                 if (ev.key == kKeyUp && g_wifi_sel > 0) {
                     g_wifi_sel--;
-                    PaintWifiList(false);
+                    UpdateWifiList();
                 } else if (ev.key == kKeyDown &&
                            g_wifi_sel < g_ap_count - 1) {
                     g_wifi_sel++;
-                    PaintWifiList(false);
+                    UpdateWifiList();
                 } else if (ev.key == kKeyOk) {
                     StartPassEdit();
                 }
@@ -961,16 +1076,15 @@ void HandleEvent(BusKeyEvent ev) {
                     g_kb_sel = (g_kb_sel + 1) % SelectableCount();
                 } else if (ev.key == kKeyOk) {
                     KbActivate();
-                    break;  // KbActivate already repainted (or changed page)
+                    break;  // KbActivate already updated (or changed page)
                 }
-                PaintKbPage(false);
+                UpdatePassEdit();
             }
             break;
 
         case Page::StopForm:
             if (ev.key == kKeyOk && ev.type == kPressLong) {
-                g_page = Page::Menu;
-                PaintMenu(true);
+                ShowPage(Page::Menu);
                 break;
             }
             if (ev.type == kPressClick) {
@@ -983,15 +1097,14 @@ void HandleEvent(BusKeyEvent ev) {
                     StopFormActivate();
                     break;
                 }
-                PaintStopForm(false);
+                UpdateStopForm();
             }
             break;
 
         case Page::StopList: {
             const int total = g_stop_count + 1;
             if (ev.key == kKeyOk && ev.type == kPressLong) {
-                g_page = Page::StopForm;
-                PaintStopForm(true);
+                ShowPage(Page::StopForm);
                 break;
             }
             if (ev.type == kPressClick) {
@@ -1001,20 +1114,18 @@ void HandleEvent(BusKeyEvent ev) {
                     g_stop_sel = (g_stop_sel + 1) % total;
                 } else if (ev.key == kKeyOk) {
                     if (g_stop_sel == 0) {
-                        g_page = Page::StopForm;
-                        PaintStopForm(true);
+                        ShowPage(Page::StopForm);
                     } else {
                         std::snprintf(
                             g_config->stop, sizeof(g_config->stop), "%.7s",
                             bus_stops::kStops[g_stop_order[g_stop_sel - 1]].code);
                         g_form_sel = kFormItemRoute;
                         LoadRoutesForStop();
-                        g_page = Page::StopForm;
-                        PaintStopForm(true);
+                        ShowPage(Page::StopForm);
                     }
                     break;
                 }
-                PaintStopList(false);
+                UpdateStopList();
             }
             break;
         }
@@ -1022,8 +1133,7 @@ void HandleEvent(BusKeyEvent ev) {
         case Page::RouteList: {
             const int total = g_route_count + 1;
             if (ev.key == kKeyOk && ev.type == kPressLong) {
-                g_page = Page::StopForm;
-                PaintStopForm(true);
+                ShowPage(Page::StopForm);
                 break;
             }
             if (ev.type == kPressClick) {
@@ -1033,18 +1143,16 @@ void HandleEvent(BusKeyEvent ev) {
                     g_route_sel = (g_route_sel + 1) % total;
                 } else if (ev.key == kKeyOk) {
                     if (g_route_sel == 0) {
-                        g_page = Page::StopForm;
-                        PaintStopForm(true);
+                        ShowPage(Page::StopForm);
                     } else {
                         std::snprintf(g_form_route, sizeof(g_form_route),
                                       "%.7s", g_routes[g_route_sel - 1]);
                         g_form_sel = kFormItemOk;
-                        g_page = Page::StopForm;
-                        PaintStopForm(true);
+                        ShowPage(Page::StopForm);
                     }
                     break;
                 }
-                PaintRouteList(false);
+                UpdateRouteList();
             }
             break;
         }
@@ -1058,17 +1166,15 @@ void HandleEvent(BusKeyEvent ev) {
 void UiTask(void*) {
     BusKeyEvent ev;
     for (;;) {
-        TickType_t wait = portMAX_DELAY;
-        if (g_page == Page::Message) {
-            const TickType_t now = xTaskGetTickCount();
-            wait = g_msg_until > now ? g_msg_until - now : 0;
-        }
-        if (xQueueReceive(g_events, &ev, wait) == pdTRUE) {
+        // Poll: events drive the UI, lv_timer_handler renders + flushes.
+        // The 20 ms tick also expires the Message page timeout.
+        if (xQueueReceive(g_events, &ev, pdMS_TO_TICKS(20)) == pdTRUE) {
             HandleEvent(ev);
-        } else if (g_page == Page::Message) {
-            // Expired: restore the page underneath.
+        } else if (g_page == Page::Message &&
+                   xTaskGetTickCount() >= g_msg_until) {
             RestoreAfterMessage();
         }
+        lv_timer_handler();
     }
 }
 
@@ -1081,14 +1187,15 @@ void Emit(BusKeyEvent event) {
 }  // namespace
 
 void BusUiOpenMenu() {
-    if (g_active || g_events == nullptr) {
+    if (g_active || g_open_pending || g_events == nullptr) {
         return;
     }
-    g_active = true;
-    g_menu_sel = 0;
-    g_page = Page::Menu;
-    PaintMenu(true);
-    ESP_LOGI(kTag, "UI opened via console");
+    // LVGL belongs to the UI task: ask it to open the menu via the queue
+    // instead of touching widgets from the console task.
+    g_open_pending = true;
+    BusKeyEvent ev = {kKeyOk, kPressLong};
+    Emit(ev);
+    ESP_LOGI(kTag, "UI open requested via console");
 }
 
 void BusUiInjectKey(int key, bool long_press) {
@@ -1135,7 +1242,12 @@ void BusUiStart(BusConfig* config, void (*on_exit)()) {
     }
     SortStopOrder();
     BusButtonsStart(Emit);
-    if (xTaskCreate(UiTask, "bus_ui", 6144, nullptr, 4, nullptr) != pdPASS) {
+    // LVGL glue: full-screen I1 framebuffer bound to the panel. Fast/flip
+    // mirror the display flags; the UI task owns LVGL from here on.
+    EpdLvglInit(BusDisplayEpd());
+    EpdLvglSetFlip(BusDisplayGetFlip());
+    EpdLvglSetFast(BusDisplayGetFast());
+    if (xTaskCreate(UiTask, "bus_ui", 10240, nullptr, 4, nullptr) != pdPASS) {
         ESP_LOGE(kTag, "failed to start UI task");
     }
 }

@@ -65,6 +65,10 @@ void BusDisplayInit(zectrix_epd_handle_t epd) {
     g_epd = epd;
 }
 
+zectrix_epd_handle_t BusDisplayEpd() {
+    return g_epd;
+}
+
 HearthCanvas& BusDisplayCanvas() {
     return g_canvas;
 }

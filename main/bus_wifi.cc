@@ -48,7 +48,16 @@ esp_err_t Connect(uint32_t timeout_ms) {
     std::strncpy(reinterpret_cast<char*>(cfg.sta.password), g_pass,
                  sizeof(cfg.sta.password));
     cfg.sta.threshold.authmode = WIFI_AUTH_WPA_PSK;
-    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &cfg));
+    const esp_err_t cfg_err = esp_wifi_set_config(WIFI_IF_STA, &cfg);
+    if (cfg_err != ESP_OK) {
+        // ESP_ERR_WIFI_STATE: the STA is mid-connect (the DISCONNECTED
+        // handler retries esp_wifi_connect on its own). The config cannot be
+        // swapped right now and the in-flight connect keeps the current
+        // credentials, so return instead of aborting — callers retry later.
+        ESP_LOGW(kTag, "set_config deferred (%s); connect already in flight",
+                 esp_err_to_name(cfg_err));
+        return cfg_err;
+    }
     xEventGroupClearBits(g_events, kConnectedBit | kGotIpBit);
     // ESP_ERR_WIFI_CONN here usually means a connect is already in flight
     // (the STA_START handler issues one); the bits will still arrive.
