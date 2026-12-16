@@ -81,7 +81,7 @@ struct zectrix_epd_t {
     bool internal_power_on = false;
     bool shadow_valid = false;
     // Which external waveform currently lives in the controller's LUT RAM.
-    // 0 = none (OTP mode), 1 = fast B/W, 2 = gray16 sequence.
+    // 0 = none (OTP mode), 1 = fast B/W, 2 = gray16 sequence, 3 = gray4.
     int external_waveform = 0;
 
     void SetCs(int level) { gpio_set_level(config.pin_cs, level); }
@@ -546,6 +546,21 @@ struct zectrix_epd_t {
         return err;
     }
 
+    // Writes the full frame as 2bpp gray4 codes. The caller's buffer already
+    // uses the RAM packing (four pixels per byte, leftmost pixel in the top
+    // two bits) and the level codes map 1:1 onto the waveform's code tables,
+    // so this is a straight row copy — no re-packing needed.
+    esp_err_t WriteGray4Frame(const uint8_t* framebuffer) {
+        esp_err_t err = SendCommand(0x10);
+        if (err == ESP_OK) err = WaitBusy("gray4 RAM write");
+        for (int y = 0; err == ESP_OK && y < kHeight; ++y) {
+            const uint8_t* src =
+                framebuffer + static_cast<size_t>(y) * kNativeStride;
+            err = SendBytes(src, static_cast<size_t>(kNativeStride));
+        }
+        return err;
+    }
+
     esp_err_t TriggerExternalBatch(bool power_on) {
         esp_err_t err = ESP_OK;
         if (power_on) {
@@ -930,6 +945,50 @@ extern "C" esp_err_t zectrix_epd_refresh_full_4bpp(zectrix_epd_handle_t handle,
     }
     const esp_err_t restore_err = handle->RestoreOtp();
     if (err == ESP_OK) err = restore_err;
+    handle->shadow_valid = false;
+    return err;
+}
+
+extern "C" esp_err_t zectrix_epd_refresh_full_gray4_2bpp(
+    zectrix_epd_handle_t handle, const uint8_t* framebuffer,
+    size_t framebuffer_size) {
+    if (handle == nullptr || framebuffer == nullptr ||
+        framebuffer_size != ZECTRIX_EPD_2BPP_FRAME_BYTES) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    MutexGuard guard(handle->mutex);
+    if (!guard.locked()) return ESP_FAIL;
+    if (!handle->powered || !handle->controller_ready) return ESP_ERR_INVALID_STATE;
+
+    // The vendor gray4 waveform is absolute and drives from a white base
+    // (code 11 = white is not driven), so establish the OTP-white base first.
+    // If panel tests show the waveform's own record-0 activation phase resets
+    // to white, this base pass could be dropped for speed.
+    esp_err_t err = handle->PrepareOtpRefresh();
+    if (err == ESP_OK) {
+        err = handle->DisplayOtpWhiteBase();
+    }
+    if (err == ESP_OK) {
+        // The vendor waveform carries its own analog parameters (PWR/VCOM/
+        // PLL), so it must go through the full external-waveform init rather
+        // than a LUT-only reload on top of the B/W analog settings.
+        err = handle->InitExternalWaveform(
+            ssd2683_waveform::kVendorGray4Waveform.data(),
+            ssd2683_waveform::kVendorGray4Waveform.size());
+        if (err == ESP_OK) handle->external_waveform = 3;
+    }
+    if (err == ESP_OK) err = handle->WriteGray4Frame(framebuffer);
+    if (err == ESP_OK) err = handle->TriggerExternalBatch(true);
+    if (handle->internal_power_on) {
+        esp_err_t off_err = handle->SendCommand(0x02);
+        if (off_err == ESP_OK) off_err = handle->SendData(0x00);
+        if (off_err == ESP_OK) off_err = handle->WaitBusy("gray4 internal power off");
+        handle->internal_power_on = false;
+        if (err == ESP_OK) err = off_err;
+    }
+    const esp_err_t restore_err = handle->RestoreOtp();
+    if (err == ESP_OK) err = restore_err;
+    // Gray levels break the B/W transition baseline used by partial refresh.
     handle->shadow_valid = false;
     return err;
 }

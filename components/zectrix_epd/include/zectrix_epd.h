@@ -16,6 +16,7 @@ extern "C" {
 #define ZECTRIX_EPD_PANEL_WIDTH 400
 #define ZECTRIX_EPD_PANEL_HEIGHT 300
 #define ZECTRIX_EPD_1BPP_FRAME_BYTES 15000
+#define ZECTRIX_EPD_2BPP_FRAME_BYTES 30000
 #define ZECTRIX_EPD_4BPP_FRAME_BYTES 60000
 
 /** Opaque driver instance. All public operations are synchronous. */
@@ -117,6 +118,22 @@ esp_err_t zectrix_epd_refresh_partial_fast_1bpp(
 esp_err_t zectrix_epd_refresh_full_4bpp(zectrix_epd_handle_t handle,
                                         const uint8_t* framebuffer,
                                         size_t framebuffer_size);
+
+/**
+ * Full-screen four-gray refresh using the panel vendor's production gray4
+ * waveform (single external-LUT pass, unlike the multi-pass 16-gray sequence).
+ *
+ * Format: 400x300, row-major, four pixels per byte, leftmost pixel in the
+ * top two bits. Level codes: 0=black, 1=dark gray, 2=light gray, 3=white.
+ * White is not driven: the refresh starts from an OTP-white base and code 11
+ * leaves pixels unchanged. The buffer must contain exactly
+ * ZECTRIX_EPD_2BPP_FRAME_BYTES bytes. Partial refresh is intentionally
+ * unsupported after this call until another full 1bpp refresh establishes a
+ * B/W base.
+ */
+esp_err_t zectrix_epd_refresh_full_gray4_2bpp(zectrix_epd_handle_t handle,
+                                              const uint8_t* framebuffer,
+                                              size_t framebuffer_size);
 
 #ifdef __cplusplus
 }

@@ -9,6 +9,7 @@
 
 #include "esp_log.h"
 #include "esp_console.h"
+#include "esp_heap_caps.h"
 #include "esp_netif.h"
 #include "esp_sntp.h"
 #include "esp_wifi.h"
@@ -189,6 +190,74 @@ void RenderStatusBar() {
     const int cx = w - 8 - cw;
     DrawSmall(cx, y_base, clock_str, cx + cw + 1, false);
     g_canvas.HLine(6, 280, w - 12, true);
+}
+
+// Four-gray test pattern for the bus-gray4 console command: the top 120 rows
+// are four pure bands (black, dark gray, light gray, white) verifying each
+// code table drives the right level; the bottom 180 rows are a vertical
+// gradient dithered to four levels with Floyd-Steinberg error diffusion
+// (serpentine scan) — the same quantizer the gray4 image mode will use.
+// Level codes match the driver API: 0=black, 1=dark gray, 2=light gray,
+// 3=white (not driven).
+void BuildGray4TestPattern(uint8_t* frame) {
+    std::memset(frame, 0, ZECTRIX_EPD_2BPP_FRAME_BYTES);
+    for (int y = 0; y < 120; ++y) {
+        const int level = y / 30;  // bands: 0, 1, 2, 3
+        for (int x = 0; x < ZECTRIX_EPD_PANEL_WIDTH; ++x) {
+            const size_t pixel =
+                static_cast<size_t>(y) * ZECTRIX_EPD_PANEL_WIDTH + x;
+            frame[pixel / 4] |=
+                static_cast<uint8_t>(level << (6 - (pixel % 4) * 2));
+        }
+    }
+    // Floyd-Steinberg diffusion. Row-local buffers live in statics so the
+    // console task stack stays small; error only flows downward, so the
+    // exact bands above are unaffected.
+    static float buf_a[ZECTRIX_EPD_PANEL_WIDTH];
+    static float buf_b[ZECTRIX_EPD_PANEL_WIDTH];
+    float* cur = buf_a;
+    float* nxt = buf_b;
+    std::memset(cur, 0, sizeof(buf_a));
+    for (int y = 120; y < ZECTRIX_EPD_PANEL_HEIGHT; ++y) {
+        std::memset(nxt, 0, sizeof(buf_b));
+        const double v = static_cast<double>(y - 120) / 179.0 * 3.0;
+        const bool left_to_right = ((y - 120) & 1) == 0;
+        for (int i = 0; i < ZECTRIX_EPD_PANEL_WIDTH; ++i) {
+            const int x =
+                left_to_right ? i : ZECTRIX_EPD_PANEL_WIDTH - 1 - i;
+            double val = v + cur[x];
+            if (val < 0.0) val = 0.0;
+            if (val > 3.0) val = 3.0;
+            int level = static_cast<int>(val + 0.5);
+            if (level > 3) level = 3;
+            const size_t pixel =
+                static_cast<size_t>(y) * ZECTRIX_EPD_PANEL_WIDTH + x;
+            frame[pixel / 4] |=
+                static_cast<uint8_t>(level << (6 - (pixel % 4) * 2));
+            // Damped diffusion (x0.75): a pure 1D gradient has no lateral
+            // ideal values for the error to drain into, so undamped FS
+            // recirculates and resonates (rows oscillate bright/dark).
+            // Damping pushes the loop gain below 1 — standard e-paper fix.
+            const double e = (val - level) * 0.75;
+            if (left_to_right) {
+                if (x + 1 < ZECTRIX_EPD_PANEL_WIDTH)
+                    cur[x + 1] += e * 7.0 / 16.0;
+                if (x - 1 >= 0) nxt[x - 1] += e * 3.0 / 16.0;
+                nxt[x] += e * 5.0 / 16.0;
+                if (x + 1 < ZECTRIX_EPD_PANEL_WIDTH)
+                    nxt[x + 1] += e * 1.0 / 16.0;
+            } else {
+                if (x - 1 >= 0) cur[x - 1] += e * 7.0 / 16.0;
+                if (x + 1 < ZECTRIX_EPD_PANEL_WIDTH)
+                    nxt[x + 1] += e * 3.0 / 16.0;
+                nxt[x] += e * 5.0 / 16.0;
+                if (x - 1 >= 0) nxt[x - 1] += e * 1.0 / 16.0;
+            }
+        }
+        float* swap = cur;
+        cur = nxt;
+        nxt = swap;
+    }
 }
 
 void RenderCard(const BusView& view, const Weather* wx, const char* stop,
@@ -508,6 +577,43 @@ extern "C" void app_main(void) {
             },
             nullptr, nullptr, nullptr};
     esp_console_cmd_register(&page_cmd);
+
+    // Gray4 waveform verification hatch: drives the four-level test pattern
+    // straight to the panel, bypassing the 1bpp canvas path. The pattern
+    // stays until the next normal paint (card refresh / UI page).
+    static const esp_console_cmd_t gray4_cmd = {
+        "bus-gray4", "Show the 4-level gray test pattern (waveform A/B)",
+        nullptr,
+        +[](int, char**) -> int {
+            if (g_epd == nullptr) {
+                printf("epd not initialized\n");
+                return 1;
+            }
+            if (!zectrix_epd_is_powered(g_epd)) {
+                const esp_err_t on = zectrix_epd_power_on(g_epd);
+                if (on != ESP_OK) {
+                    printf("power on failed: %s\n", esp_err_to_name(on));
+                    return 1;
+                }
+            }
+            uint8_t* frame = static_cast<uint8_t*>(heap_caps_malloc(
+                ZECTRIX_EPD_2BPP_FRAME_BYTES, MALLOC_CAP_8BIT));
+            if (frame == nullptr) {
+                printf("no memory for gray4 frame\n");
+                return 1;
+            }
+            BuildGray4TestPattern(frame);
+            const int64_t t0 = esp_timer_get_time();
+            const esp_err_t err = zectrix_epd_refresh_full_gray4_2bpp(
+                g_epd, frame, ZECTRIX_EPD_2BPP_FRAME_BYTES);
+            heap_caps_free(frame);
+            printf("gray4 refresh: %lld ms (%s)\n",
+                   static_cast<long long>((esp_timer_get_time() - t0) / 1000),
+                   err == ESP_OK ? "ok" : esp_err_to_name(err));
+            return err == ESP_OK ? 0 : 1;
+        },
+        nullptr, nullptr, nullptr};
+    esp_console_cmd_register(&gray4_cmd);
 
     RenderSplash("starting...");
     BusDisplaySetFlip(g_config.flip != 0);
