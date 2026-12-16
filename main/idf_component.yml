@@ -2,3 +2,4 @@ dependencies:
   idf: ">=5.4"
   espressif/cjson: "*"
   espressif/argtable3: "*"
+  lvgl/lvgl: "^9.3"
