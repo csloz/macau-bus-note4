@@ -31,3 +31,12 @@ void BusDisplayPaint(bool fast_ok = true);
 // panel's packed row width, so the band is refreshed straight from the canvas.
 // A successful full refresh must have happened since boot before this works.
 void BusDisplayPaintRows(int y0, int y1);
+
+// Full-screen four-gray refresh (vendor gray4 waveform, single pass, ~2.5 s).
+// `frame` is a caller-owned 2bpp buffer of ZECTRIX_EPD_2BPP_FRAME_BYTES bytes
+// (4 px/byte, leftmost pixel top-2-bits, 0=black … 3=white) and is ROTATED IN
+// PLACE when flip mode is on. Powers the panel on first if needed. After this
+// call, partial refreshes are blocked until the next full 1bpp paint
+// re-establishes the B/W base (page-exit paints and the 5-min ghost cleaner
+// both do a full refresh, so recovery is automatic).
+esp_err_t BusDisplayShowGray4(uint8_t* frame);

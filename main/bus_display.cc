@@ -24,6 +24,25 @@ uint8_t RevBits(uint8_t b) {
     return b;
 }
 
+// Reverses the order of the four 2-bit codes in one byte (c0c1c2c3 ->
+// c3c2c1c0), the 2bpp analogue of RevBits.
+uint8_t RevBits2bpp(uint8_t b) {
+    return static_cast<uint8_t>(((b & 0xFC) >> 6) | ((b & 0x30) >> 2) |
+                                ((b & 0x0C) << 2) | ((b & 0x03) << 6));
+}
+
+// 180-degree rotation of a packed 2bpp gray4 frame, in place: reverse the
+// byte stream AND reverse the 2-bit code order per byte, so pixel (x, y)
+// ends up at (W-1-x, H-1-y). The frame is caller-owned content.
+void RotateGray4Frame180(uint8_t* frame) {
+    constexpr size_t n = ZECTRIX_EPD_2BPP_FRAME_BYTES;
+    for (size_t i = 0; i < n / 2; i++) {
+        const uint8_t tmp = RevBits2bpp(frame[i]);
+        frame[i] = RevBits2bpp(frame[n - 1 - i]);
+        frame[n - 1 - i] = tmp;
+    }
+}
+
 }  // namespace
 
 void BusDisplaySetFlip(bool flip) {
@@ -83,6 +102,32 @@ void BusDisplayPaint(bool fast_ok) {
     if (err != ESP_OK) {
         ESP_LOGE(kTag, "refresh failed: %s", esp_err_to_name(err));
     }
+}
+
+esp_err_t BusDisplayShowGray4(uint8_t* frame) {
+    if (g_epd == nullptr || frame == nullptr) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (!zectrix_epd_is_powered(g_epd)) {
+        const esp_err_t on = zectrix_epd_power_on(g_epd);
+        if (on != ESP_OK) {
+            ESP_LOGE(kTag, "epd power on failed: %s", esp_err_to_name(on));
+            return on;
+        }
+    }
+    if (g_flip) {
+        RotateGray4Frame180(frame);
+    }
+    const int64_t t0 = esp_timer_get_time();
+    const esp_err_t err = zectrix_epd_refresh_full_gray4_2bpp(
+        g_epd, frame, ZECTRIX_EPD_2BPP_FRAME_BYTES);
+    ESP_LOGI(kTag, "gray4 full refresh: %lld ms (%s)",
+             static_cast<long long>((esp_timer_get_time() - t0) / 1000),
+             err == ESP_OK ? "ok" : esp_err_to_name(err));
+    if (err != ESP_OK) {
+        ESP_LOGE(kTag, "gray4 refresh failed: %s", esp_err_to_name(err));
+    }
+    return err;
 }
 
 void BusDisplayPaintRows(int y0, int y1) {

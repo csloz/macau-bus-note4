@@ -579,23 +579,13 @@ extern "C" void app_main(void) {
     esp_console_cmd_register(&page_cmd);
 
     // Gray4 waveform verification hatch: drives the four-level test pattern
-    // straight to the panel, bypassing the 1bpp canvas path. The pattern
-    // stays until the next normal paint (card refresh / UI page).
+    // straight to the panel, bypassing the 1bpp canvas path. Flip rotation is
+    // applied at the display boundary (BusDisplayShowGray4), like card paints.
+    // The pattern stays until the next normal paint (card refresh / UI page).
     static const esp_console_cmd_t gray4_cmd = {
         "bus-gray4", "Show the 4-level gray test pattern (waveform A/B)",
         nullptr,
         +[](int, char**) -> int {
-            if (g_epd == nullptr) {
-                printf("epd not initialized\n");
-                return 1;
-            }
-            if (!zectrix_epd_is_powered(g_epd)) {
-                const esp_err_t on = zectrix_epd_power_on(g_epd);
-                if (on != ESP_OK) {
-                    printf("power on failed: %s\n", esp_err_to_name(on));
-                    return 1;
-                }
-            }
             uint8_t* frame = static_cast<uint8_t*>(heap_caps_malloc(
                 ZECTRIX_EPD_2BPP_FRAME_BYTES, MALLOC_CAP_8BIT));
             if (frame == nullptr) {
@@ -603,12 +593,9 @@ extern "C" void app_main(void) {
                 return 1;
             }
             BuildGray4TestPattern(frame);
-            const int64_t t0 = esp_timer_get_time();
-            const esp_err_t err = zectrix_epd_refresh_full_gray4_2bpp(
-                g_epd, frame, ZECTRIX_EPD_2BPP_FRAME_BYTES);
+            const esp_err_t err = BusDisplayShowGray4(frame);
             heap_caps_free(frame);
-            printf("gray4 refresh: %lld ms (%s)\n",
-                   static_cast<long long>((esp_timer_get_time() - t0) / 1000),
+            printf("gray4 refresh: %s\n",
                    err == ESP_OK ? "ok" : esp_err_to_name(err));
             return err == ESP_OK ? 0 : 1;
         },
