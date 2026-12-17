@@ -22,7 +22,7 @@
 #include "bus_power.h"
 
 #ifndef BUSWEB_VERSION
-#define BUSWEB_VERSION "2.10.0"
+#define BUSWEB_VERSION "2.11.0"
 #endif
 
 namespace {

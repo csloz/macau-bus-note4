@@ -25,29 +25,66 @@ matching layout. Photo taken minutes apart (17:10 vs 17:11).*
 ## On-device settings (three keys: UP / DOWN / OK)
 
 Hold **OK** on the normal card to open the settings menu (UP/DOWN to pick,
-OK to open, hold OK to exit back to the card):
+OK to open, hold OK to back out one level):
 
-- **WIFI SETUP** — scans and lists networks by signal strength; OK selects.
-  Chinese and long SSIDs render in full (embedded 12px CJK font; over-long
-  names are truncated with a `..` marker, RSSI pinned right). The password is typed
-  on an on-screen keyboard (qwerty + abc/ABC/symbol pages): UP/DOWN move the
-  highlighted key, OK presses it, hold OK submits. On-screen OK and CANCEL
-  buttons are part of the keyboard nav row (SPC / OK / CAN, centered);
-  CANCEL returns to the network list at any point.
-- **BUS STOP** — a form with two dropdowns plus OK/CANCEL buttons:
-  - **STOP** opens a scrollable list of all 451 stops, sorted by code. Each
-    12px row shows the code, English name and Chinese name on one line
-    (e.g. `T394  AV. NOVA / VENETIAN  新城大馬路／威尼斯人`); the current
-    stop is preselected and `<BACK>` is the first row.
-  - **ROUTE** lists every route serving the chosen stop (queried from DSAT);
-    `<BACK>` returns without changing.
+![All settings pages: menu, stop form, stop list, route list, wifi, password keyboard](docs/screenshots/settings-ui-all.png)
+
+- **WIFI SETUP** — scans and lists networks by signal strength; each row
+  shows a 4-bar signal glyph on the right (Chinese and long SSIDs render in
+  full via the embedded 12px CJK font). The password is typed on an
+  on-screen keyboard (qwerty + abc/ABC/symbol pages) with a live input
+  field above the keys: UP/DOWN move the highlighted key, OK presses it,
+  hold OK submits. OK and CANCEL sit on the keyboard nav row (SPC / OK /
+  CAN); CANCEL returns to the network list at any point.
+- **BUS STOP** — a form with two bordered field cards (caption + current
+  value + dropdown caret) plus OK/CANCEL pill buttons:
+  - **STOP** opens a scrollable list of all 451 stops, sorted by code, with
+    an `n/total` position counter in the header. Each 16px row shows the
+    code, English name and Chinese name on one line (e.g.
+    `T394  AV. NOVA / VENETIAN  新城大馬路／威尼斯人`); the current stop is
+    preselected and `<BACK>` is the first row.
+  - **ROUTE** lists every route serving the chosen stop (queried from DSAT),
+    with `AT <stop>` in the header; `<BACK>` returns without changing.
   - Pick STOP → ROUTE → **OK** saves and reboots; **CANCEL** backs out with
     nothing saved. The bilingual stop name is shown on the form as you go.
+- **FLIP DISPLAY** — toggles 180° panel rotation (UP/DOWN swap to match).
 - **EXIT** — back to the arrivals card (repaints immediately).
 
-Scrolling lists and editors use fast partial e-paper refreshes; a full
-refresh happens on page changes and when the card repaints, which clears any
-ghosting. Saved settings survive in NVS. The USB console commands still work.
+### The settings UI runs on LVGL 9
+
+Since v2.11.0 the seven interactive screens (menu, wifi list, password
+keyboard, stop form, stop list, route list, messages) are **LVGL 9.6
+screens built from styled widgets** — they replaced the hand-rolled canvas
+painting of earlier versions. The arrivals card itself is unchanged (it
+stays on the fast canvas path).
+
+- **Direct 1bpp rendering**: LVGL renders natively into the SSD1683 panel
+  format (`LV_COLOR_FORMAT_I1`, full-screen render mode, stride 50 B/row =
+  panel layout 1:1). A flush pushes one full e-paper refresh (~1.25 s);
+  an OTP refresh every 12 flushes clears residual ghosting. The 180° flip
+  is applied at the display boundary, so widgets never rotate themselves.
+- **One UI task** owns every widget mutation and `lv_timer_handler()`;
+  the main loop and the USB console post key events to a queue (LVGL is
+  not thread-safe — this keeps painting collision-free).
+- **New fonts**: `font_ui12/16/24` are generated from **Noto Sans SC**
+  (variable font at weight 400, rasterized by `tools/gen_lvgl_font.py`) —
+  a clean modern sans for headers, labels, values and keys, replacing the
+  old bitmap-scaled pixel fonts. Chinese stop names keep the compact 12px
+  u8g2-subset font; UI symbols (· • › ← ▼) ship with the ASCII set.
+- **Modern monochrome design language**: white pages, light header with a
+  2px rule and right-aligned context, inset hairline separators, bordered
+  field cards with dropdown carets, pill buttons, full-width black
+  selection bars with white text, toast-style message cards.
+
+Individual pages (actual framebuffer captures from the device):
+
+<img src="docs/screenshots/menu.png" width="380"> <img src="docs/screenshots/form.png" width="380">
+
+<img src="docs/screenshots/stoplist.png" width="380"> <img src="docs/screenshots/route.png" width="380">
+
+<img src="docs/screenshots/wifi.png" width="380"> <img src="docs/screenshots/pass.png" width="380">
+
+Saved settings survive in NVS. The USB console commands still work.
 
 ## Configure (over USB serial)
 
@@ -121,18 +158,29 @@ idf.py -p /dev/ttyACM0 build flash monitor
 ## Layout / project map
 
 - `main/bus_main.cc`      — app flow, Quote/0-style card rendering, update loop
+- `main/bus_ui.cc/.h`     — LVGL 9 settings UI: 7 screens (menu, wifi list,
+  password keyboard, stop form, stop list, route list, messages) + event queue
 - `main/bus_api.cc/.h`    — DSAT HTTP + cJSON parsing, ETA math, weather
 - `main/bus_config.cc/.h` — NVS config (ssid/pass/stop/route) + console commands
 - `main/bus_wifi.cc/.h`   — Wi-Fi STA bring-up
 - `main/bus_stops_data.h` — generated stop database: all 451 DSAT stops with
   English + Chinese names (do not edit by hand)
+- `main/font_asc16/32/48.c`, `main/font_cjk12.c` — generated fonts: pixel-family
+  ASCII (zectrix 8x16 art at 1x/2x/3x) + u8g2-format WenQuanYi 12px CJK subset
+- `main/font_ui12/16/24.c`, `main/lvgl_fonts.h` — generated Noto Sans SC UI
+  fonts (weight 400) + symbols · • › ← ▼; full-line-box metric contract
+- `tools/gen_lvgl_font.py` — regenerates all LVGL fonts (pixel art, u8g2 blob,
+  TTF via Pillow) with round-trip + coverage validation
 - `main/u8g2_font.cc/.h`, `main/u8g2_font_macau.c/.h` — compact u8g2-format
-  WenQuanYi 12px CJK font (15 KB) + decoder; Chinese text renders through it
+  WenQuanYi 12px CJK font (15 KB) + decoder; canvas-path Chinese text
+- `components/epd_lvgl`   — LVGL↔SSD1683 glue: I1 FULL-render framebuffer
+  (+8 B palette header), flip rotation and OTP ghost-net in flush_cb
+- `components/zectrix_epd`— SSD2683 e-paper driver (ZECTRIX, MIT)
+- `components/hearth_gfx` — 400x300 1bpp canvas + ASCII font (from Hearth)
+- `docs/screenshots/`     — settings UI framebuffer captures (v2.11.0)
 - `tools/gen_stop_assets.py` — regenerates the font subset + stop database
   from `~/macau-bus/data/stops.json` (needs bdfconv from the u8g2 repo and
   `wenquanyi_9pt.bdf`; see the script header)
-- `components/zectrix_epd`— SSD2683 e-paper driver (ZECTRIX, MIT)
-- `components/hearth_gfx` — 400x300 1bpp canvas + ASCII font (from Hearth)
 - `partitions.csv`, `sdkconfig.defaults` — 16MB flash, octal PSRAM, USB console
 
 ## Firmware backup
