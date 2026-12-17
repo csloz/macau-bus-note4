@@ -100,6 +100,105 @@ def ascii_glyph(rows, widths, i, scale):
 
 
 # --------------------------------------------------------------------------
+# Source 3: TTF via Pillow — modern sans-serif UI fonts
+# --------------------------------------------------------------------------
+
+TTF_CANDIDATES = [
+    # (path, weight-axis value, or None for static fonts)
+    ("/mnt/c/Windows/Fonts/NotoSansSC-VF.ttf", 400),
+    ("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", None),
+]
+UI_SIZES = [("font_ui12", 12), ("font_ui16", 16), ("font_ui24", 24)]
+# Symbols used by the redesigned settings UI: · • › ← ▼ (dropdown caret).
+# Symbols the source renders as .notdef are dropped automatically.
+UI_SYMBOLS = [0x00B7, 0x2022, 0x203A, 0x2190, 0x25BC]
+
+
+def load_ui_font(size):
+    from PIL import ImageFont
+    for path, weight in TTF_CANDIDATES:
+        if not Path(path).exists():
+            continue
+        f = ImageFont.truetype(path, size)
+        if weight is not None:
+            try:
+                f.set_variation_by_axes([weight])  # VF default may be Thin!
+            except Exception:
+                pass  # static instance close enough
+        return f, Path(path).name
+    raise SystemExit("gen_lvgl_font: no TTF source found for UI fonts")
+
+
+def _ink_bbox(img):
+    raw = img.tobytes()
+    w, h = img.size
+    pts = [(x, y) for y in range(h) for x in range(w) if raw[y * w + x] == 0]
+    if not pts:
+        return None
+    xs = [p[0] for p in pts]
+    ys = [p[1] for p in pts]
+    return min(xs), min(ys), max(xs), max(ys)
+
+
+def ttf_glyph(font, cp, lh):
+    """Render one codepoint 1-bit in the full-line-box convention: the box
+    spans the whole line (box_h == lh, ofs_y == 0) so LVGL places box_top at
+    the line top; horizontally cropped to the ink with ofs_x = left bearing.
+    Baseline-anchored rendering keeps baselines consistent across glyphs.
+    Returns (w, h, x_off, ofs_y, adv, data); empty glyph -> (0, 0, 0, 0, adv)."""
+    from PIL import Image, ImageDraw
+    ch = chr(cp)
+    asc, _desc = font.getmetrics()
+    adv = max(1, int(round(font.getlength(ch))))
+    pad = 4
+    img = Image.new("L", (adv + 2 * pad, lh + 2 * pad), 255)
+    d = ImageDraw.Draw(img)
+    d.text((pad, asc + pad), ch, font=font, fill=0, anchor="ls")
+    img = img.point(lambda p: 0 if p < 128 else 255)
+    bbox = _ink_bbox(img)
+    if bbox is None:
+        return (0, 0, 0, 0, adv, b"")
+    l, _t, r, _b = bbox
+    x0 = l
+    x1 = r + 1
+    w = x1 - x0
+    stride = (w + 7) // 8
+    data = bytearray(stride * lh)
+    raw = img.tobytes()
+    W = img.size[0]
+    for yy in range(lh):
+        cy = pad + yy  # line top sits at canvas y=pad (baseline at asc+pad)
+        if cy >= img.size[1]:
+            break
+        for xx in range(x0, x1):
+            if raw[cy * W + xx] == 0:
+                data[yy * stride + ((xx - x0) >> 3)] |= 1 << (7 - ((xx - x0) & 7))
+    return (w, lh, l - pad, 0, adv, bytes(data))
+
+
+def ttf_metrics(font, lh):
+    """(cap_height, x_height) measured from rendered H / x."""
+    asc, _desc = font.getmetrics()
+    from PIL import Image, ImageDraw
+
+    def ink_top(ch):
+        img = Image.new("L", (64, lh + 8), 255)
+        d = ImageDraw.Draw(img)
+        d.text((8, asc + 4), ch, font=font, fill=0, anchor="ls")
+        img = img.point(lambda p: 0 if p < 128 else 255)
+        bb = _ink_bbox(img)
+        if bb is None:
+            return None
+        return bb[1] - 4
+
+    cap_t = ink_top("H")
+    x_t = ink_top("x")
+    cap = asc - cap_t if cap_t is not None else (asc * 3) // 4
+    xh = asc - x_t if x_t is not None else asc // 2
+    return cap, xh
+
+
+# --------------------------------------------------------------------------
 # Source 2: u8g2 fntpgm blob (decimal bytes)
 # --------------------------------------------------------------------------
 
@@ -381,6 +480,63 @@ def main():
     n, ng = emit_c(ROOT / "main/font_cjk12.c", "font_cjk12", glyphs, cmaps,
                    extra, LH, BL, 10, 7)
     print(f"font_cjk12: {ng} glyphs, {n} bitmap bytes")
+    cjk_glyphs = list(glyphs)  # snapshot: `glyphs` is reused by the UI loop
+
+    # --- modern sans-serif UI fonts (TTF source) --------------------------
+    # Full-line-box contract (base_line = 0, box_h == line_height, ofs_y = 0):
+    # same placement math as the ASCII pixel fonts, so the manual alignment
+    # in bus_ui.cc keeps working. Baseline-anchored rendering keeps baselines
+    # consistent across glyphs within a line.
+    ui_glyph_sets = {}
+    for name, size in UI_SIZES:
+        font, ttf_name = load_ui_font(size)
+        asc, desc = font.getmetrics()
+        lh = asc + desc + 2
+        notdef = ttf_glyph(font, 0xFFFF, lh)
+        glyphs = []
+        syms = []
+        for cp in list(range(0x20, 0x7F)) + UI_SYMBOLS:
+            g = ttf_glyph(font, cp, lh)
+            if cp >= 0x7F:
+                # Drop symbols the source renders as .notdef.
+                if g == notdef or (g[0] == 0 and notdef[0] == 0):
+                    print(f"  {name}: U+{cp:04X} notdef in {ttf_name}, skipped")
+                    continue
+                syms.append(cp)
+            assert g[0] <= 255 and g[1] <= 255, f"{name} glyph too big U+{cp:04X}"
+            assert -128 <= g[2] <= 127, f"{name} ofs_x range U+{cp:04X}: {g[2]}"
+            glyphs.append((cp,) + g)
+        ui_glyph_sets[name] = (glyphs, lh)
+        cmaps = [
+            "    {",
+            "        .range_start = 0x20, .range_length = 95,",
+            "        .glyph_id_start = 1, .unicode_list = NULL,",
+            "        .glyph_id_ofs_list = NULL, .list_length = 0,",
+            "        .type = LV_FONT_FMT_TXT_CMAP_FORMAT0_TINY",
+            "    },",
+        ]
+        extra = ""
+        if syms:
+            rel = [cp - syms[0] for cp in syms]
+            uni_lines = []
+            for i in range(0, len(rel), 12):
+                uni_lines.append("    " + ", ".join(str(r) for r in rel[i:i + 12]) + ",")
+            extra = ("static const uint16_t sym_unicode_list[] = {\n"
+                     + "\n".join(uni_lines) + "\n};\n\n")
+            cmaps += [
+                "    {",
+                f"        .range_start = 0x{syms[0]:04X}, .range_length = {syms[-1] - syms[0] + 1},",
+                f"        .glyph_id_start = {96}, .unicode_list = sym_unicode_list,",
+                "        .glyph_id_ofs_list = NULL,",
+                f"        .list_length = {len(rel)}, .type = LV_FONT_FMT_TXT_CMAP_SPARSE_TINY",
+                "    },",
+            ]
+        cap, xh = ttf_metrics(font, lh)
+        n, ng = emit_c(ROOT / "main" / f"{name}.c", name, glyphs, cmaps, extra,
+                       lh, 0, cap, xh)
+        print(f"{name}: {ng} glyphs ({size}px {ttf_name}, lh={lh}), "
+              f"{n} bitmap bytes, cap={cap} xh={xh}, "
+              f"syms={[hex(s) for s in syms]}")
 
     # --- shared header ----------------------------------------------------
     (ROOT / "main/lvgl_fonts.h").write_text(
@@ -388,13 +544,19 @@ def main():
         "#pragma once\n\n"
         '#include "lvgl.h"\n\n'
         "// Proportional 8x16 ASCII (TRMNL16-derived), 1x/2x/3x scales.\n"
+        "// Full-line boxes (base_line 0): box_top == line_top.\n"
         "extern const lv_font_t font_asc16;\n"
         "extern const lv_font_t font_asc32;\n"
         "extern const lv_font_t font_asc48;\n"
         "// WenQuanYi 12 px subset: ASCII + the CJK codepoints used by stop\n"
-        "// names. line_height 16 / base_line 6 keeps 12 px glyphs at the\n"
-        "// canvas y_base = row_y + 10 contract (pixel-identical rows).\n"
-        "extern const lv_font_t font_cjk12;\n")
+        "// names. line_height 12 / base_line 0 (u8g2 y_off folded into ofs_y).\n"
+        "extern const lv_font_t font_cjk12;\n"
+        "// Modern sans-serif UI fonts (TTF source, weight 400): printable\n"
+        "// ASCII + middle dot, bullet, guillemet, left arrow, down triangle.\n"
+        "// Full-line-box contract like the ASCII fonts.\n"
+        "extern const lv_font_t font_ui12;\n"
+        "extern const lv_font_t font_ui16;\n"
+        "extern const lv_font_t font_ui24;\n")
 
     # --- validation -------------------------------------------------------
     # 1. ASCII round-trip: unpack generated bitmaps, compare to source bits.
@@ -434,7 +596,7 @@ def main():
     gdsc = re.findall(r"\.bitmap_index = (\d+), \.adv_w = (\d+), "
                       r"\.box_w = (\d+), \.box_h = (\d+), \.ofs_x = (-?\d+), "
                       r"\.ofs_y = (-?\d+)", gen)
-    assert len(gdsc) == len(glyphs)
+    assert len(gdsc) == len(cjk_glyphs)
     cjk_fails = 0
     for i, (bidx, advw, bw, bh, ofsx, ofsy) in enumerate(gdsc):
         cp = cps[i]
@@ -445,6 +607,38 @@ def main():
             print(f"FAIL cjk U+{cp:04X} bitmap"); cjk_fails += 1
     print("cjk round-trip:", "OK" if cjk_fails == 0 else f"{cjk_fails} FAILURES")
     fails += cjk_fails
+
+    # 2b. UI font round-trip: generated bitmaps == freshly rendered glyphs,
+    #     and every printable ASCII codepoint is present.
+    ui_fails = 0
+    for name, _size in UI_SIZES:
+        gen = (ROOT / "main" / f"{name}.c").read_text()
+        m = re.search(r"glyph_bitmap\[\] = \{(.*?)\};", gen, re.S)
+        assert m, f"{name}: glyph_bitmap not found"
+        gblob = bytes(int(v, 16) for v in re.findall(
+            r"0x([0-9a-f]{2})", m.group(1)))
+        gdsc = re.findall(r"\.bitmap_index = (\d+), \.adv_w = (\d+), "
+                          r"\.box_w = (\d+), \.box_h = (\d+), \.ofs_x = (-?\d+), "
+                          r"\.ofs_y = (-?\d+)", gen)
+        glyphs, _lh = ui_glyph_sets[name]
+        assert len(gdsc) == len(glyphs), f"{name} glyph count mismatch"
+        for i, (bidx, advw, bw, bh, ofsx, ofsy) in enumerate(gdsc):
+            cp, w, h, x_off, ofs_y, adv, data = glyphs[i]
+            if (int(advw) != adv * 16 or int(bw) != w or int(bh) != h
+                    or int(ofsx) != x_off or int(ofsy) != ofs_y):
+                print(f"FAIL {name} U+{cp:04X} metrics")
+                ui_fails += 1
+                continue
+            if gblob[int(bidx):int(bidx) + len(data)] != data:
+                print(f"FAIL {name} U+{cp:04X} bitmap")
+                ui_fails += 1
+        have = {g[0] for g in glyphs}
+        miss = [c for c in range(0x20, 0x7F) if c not in have]
+        if miss:
+            print(f"FAIL {name} missing ASCII: {miss}")
+            ui_fails += len(miss)
+    print("ui round-trip:", "OK" if ui_fails == 0 else f"{ui_fails} FAILURES")
+    fails += ui_fails
 
     # 3. Coverage: every codepoint in the stop database must be in font_cjk12.
     stops = (ROOT / "main/bus_stops_data.h").read_text(errors="replace")

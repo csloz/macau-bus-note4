@@ -4,10 +4,16 @@
 #include "lvgl.h"
 
 // Proportional 8x16 ASCII (TRMNL16-derived), 1x/2x/3x scales.
+// Full-line boxes (base_line 0): box_top == line_top.
 extern const lv_font_t font_asc16;
 extern const lv_font_t font_asc32;
 extern const lv_font_t font_asc48;
 // WenQuanYi 12 px subset: ASCII + the CJK codepoints used by stop
-// names. line_height 16 / base_line 6 keeps 12 px glyphs at the
-// canvas y_base = row_y + 10 contract (pixel-identical rows).
+// names. line_height 12 / base_line 0 (u8g2 y_off folded into ofs_y).
 extern const lv_font_t font_cjk12;
+// Modern sans-serif UI fonts (TTF source, weight 400): printable
+// ASCII + middle dot, bullet, guillemet, left arrow, down triangle.
+// Full-line-box contract like the ASCII fonts.
+extern const lv_font_t font_ui12;
+extern const lv_font_t font_ui16;
+extern const lv_font_t font_ui24;

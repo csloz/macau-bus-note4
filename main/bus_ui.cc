@@ -7,11 +7,16 @@
 // epd_lvgl glue pushes a full-screen refresh on every flush (fast waveform
 // plus a periodic OTP safety net — see components/epd_lvgl).
 //
-// Text: font_cjk12 (WenQuanYi 12px subset: ASCII + stop-name CJK) for the
-// compact lists, font_asc16/32/48 (TRMNL16-derived 8x16 at 1x/2x/3x) for
-// the ASCII scales. Baseline contract: a 12px glyph's top sits at
-// row_y + 10 - h - y_off, which font_cjk12's line_height/base_line pair
-// reproduces exactly (see tools/gen_lvgl_font.py).
+// Text: font_ui12/16/24 (Noto Sans SC weight 400, rendered from TTF by
+// tools/gen_lvgl_font.py) for the chrome — titles, menu rows and values,
+// list labels, keys, buttons; font_cjk12 (WenQuanYi 12px subset) for the
+// dense stop list and anything that may contain CJK. Every font uses the
+// full-line-box contract (base_line = 0, box_h == line_height, ofs_y = 0),
+// so box_top == line_top and manual alignment is predictable.
+//
+// Look: modern 1-bit settings UI — white pages, light header with a title
+// and a 2px rule, inset hairline separators, bordered cards for fields and
+// buttons, and a full-width black selection bar with white text.
 //
 // Threading: LVGL is owned by the UI task. Console entry points
 // (BusUiOpenMenu) post key events onto the queue instead of touching
@@ -20,6 +25,7 @@
 
 #include <cstdio>
 #include <cstring>
+#include <initializer_list>
 
 #include "esp_log.h"
 #include "esp_system.h"
@@ -44,27 +50,31 @@ namespace {
 constexpr const char* kTag = "bus.ui";
 constexpr int kW = 400;
 constexpr int kH = 300;
-constexpr int kHeaderH = 40;
+constexpr int kHeaderH = 48;
+constexpr int kMargin = 16;   // side padding for all content
+constexpr int kRadius = 6;    // corner radius for cards / fields / buttons
 
-// List geometry (matches the canvas UI's rows so the layout is familiar).
-constexpr int kListY0 = kHeaderH;
+// List geometry (scaled for the 400x300 panel: roomy rows, not pixel font).
+constexpr int kListY0 = kHeaderH + 2;
 constexpr int kHintY = 282;
-constexpr int kWifiRowH = 20;
-constexpr int kWifiRowsVisible = 12;
+constexpr int kWifiRowH = 22;
+constexpr int kWifiRowsVisible = 10;
 constexpr int kStopRowH = 16;
-constexpr int kStopRowsVisible = 15;
-constexpr int kRouteRowH = 32;
-constexpr int kRouteRowsVisible = 7;
-constexpr int kRouteY0 = 58;
+constexpr int kStopRowsVisible = 14;
+constexpr int kRouteRowH = 36;
+constexpr int kRouteRowsVisible = 6;
+constexpr int kRouteY0 = 52;
+constexpr int kMenuRowH = 52;
+constexpr int kMenuY0 = 52;
 
 // ---------- keyboard cell model (unchanged from the canvas UI) ----------
 constexpr int kKbCols = 10;
 constexpr int kKbRows = 4;          // 3 char rows + nav row
-constexpr int kKbCellW = 32;        // pitch
-constexpr int kKbCellH = 34;
-constexpr int kKbPitchY = 36;
-constexpr int kKbX0 = (kW - kKbCols * kKbCellW) / 2;  // 40
-constexpr int kKbY0 = 84;
+constexpr int kKbCellW = 38;        // pitch (cells are 2px narrower)
+constexpr int kKbCellH = 36;
+constexpr int kKbPitchY = 40;
+constexpr int kKbX0 = (kW - kKbCols * kKbCellW + 2) / 2;  // 11
+constexpr int kKbY0 = 114;
 
 constexpr uint8_t kActChar = 0;
 constexpr uint8_t kActMode = 1;
@@ -198,25 +208,32 @@ lv_obj_t* g_scr = nullptr;
 // Menu rows
 lv_obj_t* g_menu_rows[kMenuCount] = {};
 lv_obj_t* g_menu_labels[kMenuCount] = {};
-// Wifi rows
+lv_obj_t* g_menu_values[kMenuCount] = {};
+// Wifi rows (signal strength drawn as 4 bars per row)
 lv_obj_t* g_wifi_rows[kWifiRowsVisible] = {};
 lv_obj_t* g_wifi_ssids[kWifiRowsVisible] = {};
-lv_obj_t* g_wifi_rssis[kWifiRowsVisible] = {};
+lv_obj_t* g_wifi_bars[kWifiRowsVisible][4] = {};
 // Keyboard cells
 lv_obj_t* g_kb_cells[kKbRows * kKbCols] = {};
 lv_obj_t* g_kb_labels[kKbRows * kKbCols] = {};
+lv_obj_t* g_kb_field = nullptr;  // bordered box around the typed text
 lv_obj_t* g_kb_typed = nullptr;
 // Stop form
 lv_obj_t* g_form_stop_btn = nullptr;
+lv_obj_t* g_form_stop_cap = nullptr;
 lv_obj_t* g_form_stop_lbl = nullptr;
+lv_obj_t* g_form_stop_caret = nullptr;
 lv_obj_t* g_form_route_btn = nullptr;
+lv_obj_t* g_form_route_cap = nullptr;
 lv_obj_t* g_form_route_lbl = nullptr;
+lv_obj_t* g_form_route_caret = nullptr;
 lv_obj_t* g_form_ok_btn = nullptr;
 lv_obj_t* g_form_ok_lbl = nullptr;
 lv_obj_t* g_form_cancel_btn = nullptr;
 lv_obj_t* g_form_cancel_lbl = nullptr;
 lv_obj_t* g_form_name = nullptr;
 // Stop list rows
+lv_obj_t* g_stop_pos = nullptr;  // header-right "n/total" position
 lv_obj_t* g_stop_rows[kStopRowsVisible] = {};
 lv_obj_t* g_stop_codes[kStopRowsVisible] = {};
 lv_obj_t* g_stop_ens[kStopRowsVisible] = {};
@@ -227,17 +244,21 @@ lv_obj_t* g_route_labels[kRouteRowsVisible] = {};
 
 // ---------- LVGL helpers ----------
 
-// Selection look: selected row = black bar with white text; keyboard cells
-// and form fields keep a 1px border so the unselected outline matches the
-// canvas UI.
-void SetSel(lv_obj_t* btn, lv_obj_t* lbl, bool sel, bool bordered) {
+// Selection look: selected = black fill with white text; border_w is the
+// outline width kept in both states (0 = bare rows, 1 = keyboard cells,
+// 2 = field/button cards). Every text label that flips with the selection
+// is passed in `labels`.
+void SetSel(lv_obj_t* btn, bool sel, int border_w,
+            std::initializer_list<lv_obj_t*> labels) {
     lv_obj_set_style_bg_color(btn,
                               sel ? lv_color_black() : lv_color_white(), 0);
     lv_obj_set_style_bg_opa(btn, LV_OPA_COVER, 0);
-    lv_obj_set_style_border_width(btn, bordered ? 1 : 0, 0);
+    lv_obj_set_style_border_width(btn, border_w, 0);
     lv_obj_set_style_border_color(btn, lv_color_black(), 0);
-    lv_obj_set_style_text_color(lbl,
-                                sel ? lv_color_white() : lv_color_black(), 0);
+    const lv_color_t fg = sel ? lv_color_white() : lv_color_black();
+    for (lv_obj_t* lbl : labels) {
+        lv_obj_set_style_text_color(lbl, fg, 0);
+    }
 }
 
 lv_obj_t* MakeScreen() {
@@ -258,34 +279,59 @@ void StyleBar(lv_obj_t* obj) {
     lv_obj_clear_flag(obj, LV_OBJ_FLAG_SCROLLABLE);
 }
 
-lv_obj_t* MakeHeader(lv_obj_t* scr, const char* title) {
-    lv_obj_t* bar = lv_obj_create(scr);
-    lv_obj_set_size(bar, kW, kHeaderH);
-    lv_obj_set_pos(bar, 0, 0);
-    StyleBar(bar);
-    lv_obj_t* lbl = lv_label_create(bar);
-    lv_label_set_text(lbl, title);
-    lv_obj_set_style_text_font(lbl, &font_asc32, 0);
-    lv_obj_set_style_text_color(lbl, lv_color_white(), 0);
-    lv_obj_align(lbl, LV_ALIGN_TOP_LEFT, 12, 4);
-    return bar;
-}
-
-lv_obj_t* MakeHint(lv_obj_t* scr, const char* text) {
-    lv_obj_t* lbl = lv_label_create(scr);
-    lv_label_set_text(lbl, text);
-    lv_obj_set_style_text_font(lbl, &font_asc16, 0);
-    lv_obj_set_style_text_color(lbl, lv_color_black(), 0);
-    lv_obj_align(lbl, LV_ALIGN_TOP_LEFT, 12, kHintY);
-    return lbl;
-}
-
 lv_obj_t* MakeLabel(lv_obj_t* parent, const char* text, const lv_font_t* font) {
     lv_obj_t* lbl = lv_label_create(parent);
     lv_label_set_text(lbl, text);
     lv_obj_set_style_text_font(lbl, font, 0);
     lv_obj_set_style_text_color(lbl, lv_color_black(), 0);
     return lbl;
+}
+
+// Light header: title top-left over a 2px rule at the bottom edge (the
+// screen is already white — no bar needed).
+lv_obj_t* MakeHeader(lv_obj_t* scr, const char* title) {
+    lv_obj_t* lbl = MakeLabel(scr, title, &font_ui24);
+    lv_obj_align(lbl, LV_ALIGN_TOP_LEFT, kMargin, 7);
+    lv_obj_t* rule = lv_obj_create(scr);
+    lv_obj_set_size(rule, kW, 2);
+    lv_obj_set_pos(rule, 0, kHeaderH - 2);
+    StyleBar(rule);
+    return rule;
+}
+
+// Optional right-aligned header slot (position counter, "AT <stop>", ...).
+lv_obj_t* MakeHeaderRight(lv_obj_t* scr, const char* text) {
+    lv_obj_t* lbl = MakeLabel(scr, text, &font_ui16);
+    lv_obj_align(lbl, LV_ALIGN_TOP_RIGHT, -kMargin, 13);
+    return lbl;
+}
+
+lv_obj_t* MakeHint(lv_obj_t* scr, const char* text) {
+    lv_obj_t* lbl = MakeLabel(scr, text, &font_ui12);
+    lv_obj_align(lbl, LV_ALIGN_TOP_LEFT, kMargin, kHintY);
+    return lbl;
+}
+
+// Inset hairline separator between list rows.
+void MakeSep(lv_obj_t* scr, int y) {
+    lv_obj_t* sep = lv_obj_create(scr);
+    lv_obj_set_size(sep, kW - 2 * kMargin, 1);
+    lv_obj_set_pos(sep, kMargin, y);
+    StyleBar(sep);
+}
+
+// Bordered card (form fields, message toast): 2px black outline, rounded.
+lv_obj_t* MakeBox(lv_obj_t* parent, int x, int y, int w, int h) {
+    lv_obj_t* box = lv_obj_create(parent);
+    lv_obj_set_size(box, w, h);
+    lv_obj_set_pos(box, x, y);
+    lv_obj_set_style_bg_color(box, lv_color_white(), 0);
+    lv_obj_set_style_bg_opa(box, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_color(box, lv_color_black(), 0);
+    lv_obj_set_style_border_width(box, 2, 0);
+    lv_obj_set_style_radius(box, kRadius, 0);
+    lv_obj_clear_flag(box, LV_OBJ_FLAG_SCROLLABLE);
+    return box;
 }
 
 lv_obj_t* MakeRow(lv_obj_t* parent, int x, int y, int w, int h) {
@@ -376,28 +422,43 @@ void BuildMenu() {
     g_scr = MakeScreen();
     MakeHeader(g_scr, "SETTINGS");
     for (int i = 0; i < kMenuCount; i++) {
-        g_menu_rows[i] = MakeRow(g_scr, 0, 48 + i * 56, kW, 56);
-        g_menu_labels[i] = MakeLabel(g_menu_rows[i], kMenuItems[i], &font_asc48);
-        lv_obj_align(g_menu_labels[i], LV_ALIGN_TOP_LEFT, 48, 4);
+        g_menu_rows[i] = MakeRow(g_scr, 0, kMenuY0 + i * kMenuRowH, kW,
+                                 kMenuRowH);
+        g_menu_labels[i] = MakeLabel(g_menu_rows[i], kMenuItems[i], &font_ui24);
+        lv_obj_align(g_menu_labels[i], LV_ALIGN_LEFT_MID, kMargin, 0);
+        g_menu_values[i] = MakeLabel(g_menu_rows[i], "", &font_ui16);
+        lv_obj_align(g_menu_values[i], LV_ALIGN_RIGHT_MID, -kMargin, 0);
+    }
+    for (int i = 0; i < kMenuCount - 1; i++) {
+        MakeSep(g_scr, kMenuY0 + (i + 1) * kMenuRowH - 1);
     }
     MakeHint(g_scr, "OK=open  HOLD OK=exit");
-    // The flip item's label is dynamic.
-    char label[16];
-    std::snprintf(label, sizeof(label), "FLIP: %s",
-                  BusDisplayGetFlip() ? "ON" : "OFF");
-    lv_label_set_text(g_menu_labels[kMenuFlip], label);
 }
 
 void UpdateMenu() {
+    char val[40];
     for (int i = 0; i < kMenuCount; i++) {
-        SetSel(g_menu_rows[i], g_menu_labels[i], i == g_menu_sel, false);
+        const char* v = "";
+        if (i == 0) {
+            std::snprintf(val, sizeof(val), "%.28s", g_config->ssid);
+            v = val;
+        } else if (i == 1) {
+            std::snprintf(val, sizeof(val), "%s %s", g_config->stop,
+                          g_config->route);
+            v = val;
+        } else if (i == kMenuFlip) {
+            v = BusDisplayGetFlip() ? "ON" : "OFF";
+        }
+        lv_label_set_text(g_menu_values[i], v);
+        SetSel(g_menu_rows[i], i == g_menu_sel, 0,
+               {g_menu_labels[i], g_menu_values[i]});
     }
 }
 
 void BuildWifiScanning() {
     g_scr = MakeScreen();
     MakeHeader(g_scr, "WIFI SETUP");
-    lv_obj_t* lbl = MakeLabel(g_scr, "SCANNING...", &font_asc32);
+    lv_obj_t* lbl = MakeLabel(g_scr, "SCANNING...", &font_ui24);
     lv_obj_align(lbl, LV_ALIGN_CENTER, 0, 0);
 }
 
@@ -405,7 +466,7 @@ void BuildWifiList() {
     g_scr = MakeScreen();
     MakeHeader(g_scr, "WIFI SETUP");
     if (g_ap_count == 0) {
-        lv_obj_t* lbl = MakeLabel(g_scr, "NO NETWORKS FOUND", &font_asc32);
+        lv_obj_t* lbl = MakeLabel(g_scr, "NO NETWORKS FOUND", &font_ui24);
         lv_obj_align(lbl, LV_ALIGN_CENTER, 0, 0);
         MakeHint(g_scr, "HOLD OK=back");
         return;
@@ -415,9 +476,17 @@ void BuildWifiList() {
                                    kWifiRowH);
         g_wifi_ssids[row] = MakeLabel(g_wifi_rows[row], "", &font_cjk12);
         lv_label_set_long_mode(g_wifi_ssids[row], LV_LABEL_LONG_MODE_DOTS);
-        lv_obj_align(g_wifi_ssids[row], LV_ALIGN_TOP_LEFT, 12, 4);
-        g_wifi_rssis[row] = MakeLabel(g_wifi_rows[row], "", &font_cjk12);
-        lv_obj_align(g_wifi_rssis[row], LV_ALIGN_TOP_RIGHT, -12, 4);
+        lv_obj_set_width(g_wifi_ssids[row], 342);
+        lv_obj_align(g_wifi_ssids[row], LV_ALIGN_LEFT_MID, kMargin, 0);
+        // Signal strength: 4 bottom-aligned bars pinned right (row-relative).
+        for (int b = 0; b < 4; b++) {
+            lv_obj_t* bar = lv_obj_create(g_wifi_rows[row]);
+            const int bh = 5 + b * 3;  // 5, 8, 11, 14
+            lv_obj_set_size(bar, 3, bh);
+            lv_obj_set_pos(bar, 366 + b * 5, 18 - bh);
+            StyleBar(bar);
+            g_wifi_bars[row][b] = bar;
+        }
     }
     MakeHint(g_scr, "OK=select  HOLD OK=back");
 }
@@ -441,26 +510,38 @@ void UpdateWifiList() {
         lv_obj_clear_flag(g_wifi_rows[row], LV_OBJ_FLAG_HIDDEN);
         const BusWifiAp& ap = g_aps[idx];
         lv_label_set_text(g_wifi_ssids[row], ap.ssid);
-        char rssi[8];
-        std::snprintf(rssi, sizeof(rssi), "%d", ap.rssi);
-        lv_label_set_text(g_wifi_rssis[row], rssi);
-        // SSID gets everything up to 40px before the right-pinned RSSI.
-        lv_obj_update_layout(g_wifi_rssis[row]);
-        const int rw = static_cast<int>(lv_obj_get_width(g_wifi_rssis[row]));
-        lv_obj_set_width(g_wifi_ssids[row], kW - 12 - 40 - rw - 12);
-        SetSel(g_wifi_rows[row], g_wifi_ssids[row], idx == g_wifi_sel, false);
+        const bool sel = idx == g_wifi_sel;
+        const lv_color_t fg = sel ? lv_color_white() : lv_color_black();
+        const int bars = ap.rssi >= -55 ? 4 : ap.rssi >= -65 ? 3
+                        : ap.rssi >= -75 ? 2 : 1;
+        for (int b = 0; b < 4; b++) {
+            lv_obj_set_style_bg_color(g_wifi_bars[row][b], fg, 0);
+            if (b < bars) {
+                lv_obj_clear_flag(g_wifi_bars[row][b], LV_OBJ_FLAG_HIDDEN);
+            } else {
+                lv_obj_add_flag(g_wifi_bars[row][b], LV_OBJ_FLAG_HIDDEN);
+            }
+        }
+        SetSel(g_wifi_rows[row], sel, 0, {g_wifi_ssids[row]});
     }
 }
 
 void BuildPassEdit() {
     g_scr = MakeScreen();
     MakeHeader(g_scr, "WIFI PASSWORD");
-    lv_obj_t* for_lbl = MakeLabel(g_scr, "FOR:", &font_asc16);
-    lv_obj_align(for_lbl, LV_ALIGN_TOP_LEFT, 12, 44);
-    lv_obj_t* ssid = MakeLabel(g_scr, g_chosen_ssid, &font_cjk12);
-    lv_obj_set_width(ssid, kW - 44 - 12);
-    lv_label_set_long_mode(ssid, LV_LABEL_LONG_MODE_WRAP);
-    lv_obj_align(ssid, LV_ALIGN_TOP_LEFT, 44, 44);
+    char for_line[48];
+    std::snprintf(for_line, sizeof(for_line), "FOR: %.30s", g_chosen_ssid);
+    lv_obj_t* for_lbl = MakeLabel(g_scr, for_line, &font_cjk12);
+    lv_obj_set_width(for_lbl, kW - 2 * kMargin);
+    lv_label_set_long_mode(for_lbl, LV_LABEL_LONG_MODE_DOTS);
+    lv_obj_align(for_lbl, LV_ALIGN_TOP_LEFT, kMargin, 52);
+
+    // Typed password in a bordered field above the keys (modern input look).
+    g_kb_field = MakeBox(g_scr, kMargin, 70, kW - 2 * kMargin, 36);
+    g_kb_typed = MakeLabel(g_kb_field, "", &font_ui24);
+    lv_label_set_long_mode(g_kb_typed, LV_LABEL_LONG_MODE_CLIP);
+    lv_obj_set_width(g_kb_typed, kW - 2 * kMargin - 20);
+    lv_obj_align(g_kb_typed, LV_ALIGN_LEFT_MID, 10, 0);
 
     for (int r = 0; r < kKbRows; r++) {
         for (int c = 0; c < kKbCols; c++) {
@@ -468,14 +549,11 @@ void BuildPassEdit() {
             g_kb_cells[i] = MakeRow(g_scr, kKbX0 + c * kKbCellW,
                                     kKbY0 + r * kKbPitchY, kKbCellW - 2,
                                     kKbCellH);
-            g_kb_labels[i] = MakeLabel(g_kb_cells[i], "", &font_asc32);
+            lv_obj_set_style_radius(g_kb_cells[i], 4, 0);
+            g_kb_labels[i] = MakeLabel(g_kb_cells[i], "", &font_ui24);
             lv_obj_align(g_kb_labels[i], LV_ALIGN_CENTER, 0, 0);
         }
     }
-    g_kb_typed = MakeLabel(g_scr, "", &font_asc32);
-    lv_obj_set_width(g_kb_typed, kW - 24);
-    lv_label_set_long_mode(g_kb_typed, LV_LABEL_LONG_MODE_CLIP);
-    lv_obj_align(g_kb_typed, LV_ALIGN_TOP_LEFT, 12, 246);
     MakeHint(g_scr, "UP/DOWN=move  OK=pick  HOLD OK=done");
 }
 
@@ -492,12 +570,12 @@ void UpdatePassEdit() {
             }
             lv_obj_clear_flag(g_kb_cells[i], LV_OBJ_FLAG_HIDDEN);
             lv_label_set_text(g_kb_labels[i], cell->label);
-            // Single characters render big; multi-char labels stay small so
-            // "DEL"/"SPC"/"CAN"/mode keys fit the 30px cell.
+            // Single characters render big; multi-char labels (DEL/SPC/CAN/
+            // mode keys) stay small so they fit the 36px cell.
             const bool single = cell->label[0] != '\0' && cell->label[1] == '\0';
             lv_obj_set_style_text_font(g_kb_labels[i],
-                                       single ? &font_asc32 : &font_asc16, 0);
-            SetSel(g_kb_cells[i], g_kb_labels[i], r == sr && c == sc, true);
+                                       single ? &font_ui24 : &font_ui12, 0);
+            SetSel(g_kb_cells[i], r == sr && c == sc, 1, {g_kb_labels[i]});
         }
     }
     // Typed text: the tail that fits, with a cursor underscore.
@@ -512,34 +590,43 @@ void UpdatePassEdit() {
 void BuildStopForm() {
     g_scr = MakeScreen();
     MakeHeader(g_scr, "BUS STOP");
-    lv_obj_t* stop_lbl = MakeLabel(g_scr, "STOP", &font_asc32);
-    lv_obj_align(stop_lbl, LV_ALIGN_TOP_LEFT, 16, 54);
-    g_form_stop_btn = MakeRow(g_scr, 130, 48, 140, 36);
-    g_form_stop_lbl = MakeLabel(g_form_stop_btn, "", &font_asc32);
-    lv_obj_align(g_form_stop_lbl, LV_ALIGN_TOP_LEFT, 12, 2);
-    lv_obj_t* stop_v = MakeLabel(g_scr, "v", &font_asc32);
-    lv_obj_align(stop_v, LV_ALIGN_TOP_LEFT, 278, 54);
 
-    lv_obj_t* route_lbl = MakeLabel(g_scr, "ROUTE", &font_asc32);
-    lv_obj_align(route_lbl, LV_ALIGN_TOP_LEFT, 16, 102);
-    g_form_route_btn = MakeRow(g_scr, 130, 96, 140, 36);
-    g_form_route_lbl = MakeLabel(g_form_route_btn, "", &font_asc32);
-    lv_obj_align(g_form_route_lbl, LV_ALIGN_TOP_LEFT, 12, 2);
-    lv_obj_t* route_v = MakeLabel(g_scr, "v", &font_asc32);
-    lv_obj_align(route_v, LV_ALIGN_TOP_LEFT, 278, 102);
+    // STOP field card: small caption, big value, dropdown caret.
+    g_form_stop_btn = MakeBox(g_scr, kMargin, 56, kW - 2 * kMargin, 60);
+    g_form_stop_cap = MakeLabel(g_form_stop_btn, "STOP", &font_ui12);
+    lv_obj_align(g_form_stop_cap, LV_ALIGN_TOP_LEFT, 12, 8);
+    g_form_stop_lbl = MakeLabel(g_form_stop_btn, "", &font_ui24);
+    lv_obj_set_width(g_form_stop_lbl, kW - 2 * kMargin - 60);
+    lv_label_set_long_mode(g_form_stop_lbl, LV_LABEL_LONG_MODE_DOTS);
+    lv_obj_align(g_form_stop_lbl, LV_ALIGN_TOP_LEFT, 12, 26);
+    g_form_stop_caret = MakeLabel(g_form_stop_btn, "\u25BC", &font_ui24);
+    lv_obj_align(g_form_stop_caret, LV_ALIGN_TOP_RIGHT, -12, 14);
 
-    lv_obj_t* name_lbl = MakeLabel(g_scr, "NAME:", &font_asc16);
-    lv_obj_align(name_lbl, LV_ALIGN_TOP_LEFT, 16, 146);
+    // ROUTE field card.
+    g_form_route_btn = MakeBox(g_scr, kMargin, 124, kW - 2 * kMargin, 60);
+    g_form_route_cap = MakeLabel(g_form_route_btn, "ROUTE", &font_ui12);
+    lv_obj_align(g_form_route_cap, LV_ALIGN_TOP_LEFT, 12, 8);
+    g_form_route_lbl = MakeLabel(g_form_route_btn, "", &font_ui24);
+    lv_obj_set_width(g_form_route_lbl, kW - 2 * kMargin - 60);
+    lv_label_set_long_mode(g_form_route_lbl, LV_LABEL_LONG_MODE_DOTS);
+    lv_obj_align(g_form_route_lbl, LV_ALIGN_TOP_LEFT, 12, 26);
+    g_form_route_caret = MakeLabel(g_form_route_btn, "\u25BC", &font_ui24);
+    lv_obj_align(g_form_route_caret, LV_ALIGN_TOP_RIGHT, -12, 14);
+
+    // Chinese + English name of the configured stop.
     g_form_name = MakeLabel(g_scr, "", &font_cjk12);
-    lv_obj_set_width(g_form_name, kW - 60 - 8);
+    lv_obj_set_width(g_form_name, kW - 2 * kMargin);
     lv_label_set_long_mode(g_form_name, LV_LABEL_LONG_MODE_DOTS);
-    lv_obj_align(g_form_name, LV_ALIGN_TOP_LEFT, 60, 142);
+    lv_obj_align(g_form_name, LV_ALIGN_TOP_LEFT, kMargin, 192);
 
-    g_form_ok_btn = MakeRow(g_scr, 60, 196, 110, 44);
-    g_form_ok_lbl = MakeLabel(g_form_ok_btn, "OK", &font_asc32);
+    // OK / CANCEL pill buttons, centered as a pair.
+    g_form_ok_btn = MakeRow(g_scr, 92, 228, 100, 44);
+    lv_obj_set_style_radius(g_form_ok_btn, kRadius, 0);
+    g_form_ok_lbl = MakeLabel(g_form_ok_btn, "OK", &font_ui16);
     lv_obj_align(g_form_ok_lbl, LV_ALIGN_CENTER, 0, 0);
-    g_form_cancel_btn = MakeRow(g_scr, 200, 196, 150, 44);
-    g_form_cancel_lbl = MakeLabel(g_form_cancel_btn, "CANCEL", &font_asc16);
+    g_form_cancel_btn = MakeRow(g_scr, 208, 228, 100, 44);
+    lv_obj_set_style_radius(g_form_cancel_btn, kRadius, 0);
+    g_form_cancel_lbl = MakeLabel(g_form_cancel_btn, "CANCEL", &font_ui16);
     lv_obj_align(g_form_cancel_lbl, LV_ALIGN_CENTER, 0, 0);
     MakeHint(g_scr, "UP/DOWN=field  OK=open/act");
 }
@@ -549,12 +636,13 @@ void UpdateStopForm() {
                       g_config->stop[0] ? g_config->stop : "--");
     lv_label_set_text(g_form_route_lbl,
                       g_form_route[0] ? g_form_route : "--");
-    SetSel(g_form_stop_btn, g_form_stop_lbl, g_form_sel == kFormItemStop, true);
-    SetSel(g_form_route_btn, g_form_route_lbl,
-           g_form_sel == kFormItemRoute, true);
-    SetSel(g_form_ok_btn, g_form_ok_lbl, g_form_sel == kFormItemOk, true);
-    SetSel(g_form_cancel_btn, g_form_cancel_lbl,
-           g_form_sel == kFormItemCancel, true);
+    SetSel(g_form_stop_btn, g_form_sel == kFormItemStop, 2,
+           {g_form_stop_cap, g_form_stop_lbl, g_form_stop_caret});
+    SetSel(g_form_route_btn, g_form_sel == kFormItemRoute, 2,
+           {g_form_route_cap, g_form_route_lbl, g_form_route_caret});
+    SetSel(g_form_ok_btn, g_form_sel == kFormItemOk, 2, {g_form_ok_lbl});
+    SetSel(g_form_cancel_btn, g_form_sel == kFormItemCancel, 2,
+           {g_form_cancel_lbl});
     // Chinese + English name of the chosen stop.
     char line[180] = "";
     for (int i = 0; i < g_stop_count; i++) {
@@ -570,16 +658,17 @@ void UpdateStopForm() {
 void BuildStopList() {
     g_scr = MakeScreen();
     MakeHeader(g_scr, "PICK STOP");
+    g_stop_pos = MakeHeaderRight(g_scr, "");
     for (int row = 0; row < kStopRowsVisible; row++) {
         g_stop_rows[row] = MakeRow(g_scr, 0, kListY0 + row * kStopRowH, kW,
                                    kStopRowH);
         g_stop_codes[row] = MakeLabel(g_stop_rows[row], "", &font_cjk12);
-        lv_obj_align(g_stop_codes[row], LV_ALIGN_TOP_LEFT, 4, 0);
+        lv_obj_align(g_stop_codes[row], LV_ALIGN_LEFT_MID, 12, 0);
         g_stop_ens[row] = MakeLabel(g_stop_rows[row], "", &font_cjk12);
         lv_label_set_long_mode(g_stop_ens[row], LV_LABEL_LONG_MODE_DOTS);
-        lv_obj_align(g_stop_ens[row], LV_ALIGN_TOP_LEFT, 44, 0);
+        lv_obj_align(g_stop_ens[row], LV_ALIGN_LEFT_MID, 52, 0);
         g_stop_cns[row] = MakeLabel(g_stop_rows[row], "", &font_cjk12);
-        lv_obj_align(g_stop_cns[row], LV_ALIGN_TOP_RIGHT, -6, 0);
+        lv_obj_align(g_stop_cns[row], LV_ALIGN_RIGHT_MID, -8, 0);
     }
     MakeHint(g_scr, "OK=pick  HOLD OK=back");
 }
@@ -592,6 +681,9 @@ void UpdateStopList() {
         if (first < 0) first = 0;
         if (first > total - kStopRowsVisible) first = total - kStopRowsVisible;
     }
+    char pos[24];
+    std::snprintf(pos, sizeof(pos), "%d/%d", g_stop_sel + 1, total);
+    lv_label_set_text(g_stop_pos, pos);
     for (int row = 0; row < kStopRowsVisible; row++) {
         const int idx = first + row;
         if (idx >= total) {
@@ -602,13 +694,11 @@ void UpdateStopList() {
         const bool sel = idx == g_stop_sel;
         if (idx == 0) {
             lv_label_set_text(g_stop_codes[row], "<BACK>");
-            lv_obj_align(g_stop_codes[row], LV_ALIGN_TOP_LEFT, 12, 0);
             lv_obj_add_flag(g_stop_ens[row], LV_OBJ_FLAG_HIDDEN);
             lv_obj_add_flag(g_stop_cns[row], LV_OBJ_FLAG_HIDDEN);
         } else {
             const auto& st = bus_stops::kStops[g_stop_order[idx - 1]];
             lv_label_set_text(g_stop_codes[row], st.code);
-            lv_obj_align(g_stop_codes[row], LV_ALIGN_TOP_LEFT, 4, 0);
             lv_obj_clear_flag(g_stop_ens[row], LV_OBJ_FLAG_HIDDEN);
             lv_obj_clear_flag(g_stop_cns[row], LV_OBJ_FLAG_HIDDEN);
             lv_label_set_text(g_stop_ens[row], st.nameEn);
@@ -616,34 +706,26 @@ void UpdateStopList() {
             // Right-pinned Chinese name; English fills what's left.
             lv_obj_update_layout(g_stop_cns[row]);
             const int cn_w = static_cast<int>(lv_obj_get_width(g_stop_cns[row]));
-            const int cn_x = kW - 6 - cn_w;
+            const int cn_x = kW - 8 - cn_w;
             lv_obj_set_width(g_stop_ens[row],
-                             cn_x > 44 + 8 ? cn_x - 8 - 44 : 0);
+                             cn_x > 52 + 8 ? cn_x - 8 - 52 : 0);
         }
-        SetSel(g_stop_rows[row], g_stop_codes[row], sel, false);
-        if (idx > 0) {
-            lv_obj_set_style_text_color(g_stop_ens[row],
-                                        sel ? lv_color_white() : lv_color_black(),
-                                        0);
-            lv_obj_set_style_text_color(g_stop_cns[row],
-                                        sel ? lv_color_white() : lv_color_black(),
-                                        0);
-        }
+        SetSel(g_stop_rows[row], sel, 0,
+               {g_stop_codes[row], g_stop_ens[row], g_stop_cns[row]});
     }
 }
 
 void BuildRouteList() {
     g_scr = MakeScreen();
+    char at[24];
+    std::snprintf(at, sizeof(at), "AT %s", g_config->stop);
     MakeHeader(g_scr, "PICK ROUTE");
-    char sub[48];
-    std::snprintf(sub, sizeof(sub), "ROUTES AT %s", g_config->stop);
-    lv_obj_t* sub_lbl = MakeLabel(g_scr, sub, &font_asc16);
-    lv_obj_align(sub_lbl, LV_ALIGN_TOP_LEFT, 12, 42);
+    MakeHeaderRight(g_scr, at);
     for (int row = 0; row < kRouteRowsVisible; row++) {
         g_route_rows[row] = MakeRow(g_scr, 0, kRouteY0 + row * kRouteRowH, kW,
                                     kRouteRowH);
-        g_route_labels[row] = MakeLabel(g_route_rows[row], "", &font_asc32);
-        lv_obj_align(g_route_labels[row], LV_ALIGN_TOP_LEFT, 24, 0);
+        g_route_labels[row] = MakeLabel(g_route_rows[row], "", &font_ui24);
+        lv_obj_align(g_route_labels[row], LV_ALIGN_LEFT_MID, 20, 0);
     }
     MakeHint(g_scr, "OK=pick  HOLD OK=back");
 }
@@ -667,20 +749,21 @@ void UpdateRouteList() {
         lv_obj_clear_flag(g_route_rows[row], LV_OBJ_FLAG_HIDDEN);
         if (idx == 0) {
             lv_label_set_text(g_route_labels[row], "<BACK>");
-            lv_obj_align(g_route_labels[row], LV_ALIGN_TOP_LEFT, 12, 0);
         } else {
             lv_label_set_text(g_route_labels[row], g_routes[idx - 1]);
-            lv_obj_align(g_route_labels[row], LV_ALIGN_TOP_LEFT, 24, 0);
         }
-        SetSel(g_route_rows[row], g_route_labels[row], idx == g_route_sel,
-               false);
+        SetSel(g_route_rows[row], idx == g_route_sel, 0,
+               {g_route_labels[row]});
     }
 }
 
 void BuildMessage() {
     g_scr = MakeScreen();
-    MakeHeader(g_scr, "NOTE4 BUS");
-    lv_obj_t* lbl = MakeLabel(g_scr, g_msg, &font_asc32);
+    // Toast-style card (no header): transient status text.
+    lv_obj_t* card = MakeBox(g_scr, 40, 100, 320, 100);
+    lv_obj_t* lbl = MakeLabel(card, g_msg, &font_ui16);
+    lv_label_set_long_mode(lbl, LV_LABEL_LONG_MODE_WRAP);
+    lv_obj_set_width(lbl, 280);
     lv_obj_align(lbl, LV_ALIGN_CENTER, 0, 0);
 }
 
