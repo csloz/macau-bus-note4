@@ -13,6 +13,14 @@ constexpr int kWidth = 400;
 constexpr int kHeight = 300;
 constexpr size_t kFrameBytes = static_cast<size_t>(kWidth) / 8 * kHeight;  // 15000
 constexpr size_t kStride = kWidth / 8;  // 50 bytes/row == the panel's packing
+// LVGL 9.6 treats I1 as an indexed format: lv_draw_buf_goto_xy() skips a
+// 2-entry palette (LV_COLOR_INDEXED_PALETTE_SIZE(I1)=2 * sizeof(lv_color32_t)
+// = 8 bytes) at the head of the buffer for EVERY address it computes. Hand
+// LVGL a buffer that includes that 8-byte header, and read the frame back at
+// +8. Without it every row lands 8 bytes late: the last row overflows the
+// heap block and the pushed frame is skewed (verified via fb dump: all
+// rects/labels uniformly +64 px with right-edge bleed into the next row).
+constexpr size_t kPaletteBytes = 8;
 
 // Ghosting safety net: every Nth flush forces the OTP waveform even in fast
 // mode. The 5-min ghost cleaner is gated off while the settings UI is open,
@@ -21,7 +29,7 @@ constexpr uint32_t kOtpEvery = 12;
 
 zectrix_epd_handle_t s_epd = nullptr;
 lv_display_t* s_disp = nullptr;
-uint8_t* s_fb = nullptr;       // persistent frame; LVGL order == panel order
+uint8_t* s_fb = nullptr;       // palette header (8B) + frame; LVGL order == panel order
 uint8_t* s_rotated = nullptr;  // scratch for the 180-degree rotation
 bool s_flip = false;
 bool s_fast = false;
@@ -46,12 +54,12 @@ void FlushCb(lv_display_t* disp, const lv_area_t* area, uint8_t* px_map) {
             return;
         }
     }
-    const uint8_t* frame = s_fb;
+    const uint8_t* frame = s_fb + kPaletteBytes;  // LVGL writes rows at +8
     if (s_flip) {
         // 180 degrees = reverse the byte stream and reverse bits per byte:
         // pixel (x, y) ends up at (W-1-x, H-1-y).
         for (size_t i = 0; i < kFrameBytes; i++) {
-            s_rotated[kFrameBytes - 1 - i] = RevBits(s_fb[i]);
+            s_rotated[kFrameBytes - 1 - i] = RevBits(s_fb[kPaletteBytes + i]);
         }
         frame = s_rotated;
     }
@@ -80,18 +88,20 @@ void EpdLvglInit(zectrix_epd_handle_t epd) {
     lv_tick_set_cb(+[](void) -> uint32_t {
         return static_cast<uint32_t>(esp_timer_get_time() / 1000);
     });
-    s_fb = static_cast<uint8_t*>(malloc(kFrameBytes));
+    s_fb = static_cast<uint8_t*>(malloc(kFrameBytes + kPaletteBytes));
     s_rotated = static_cast<uint8_t*>(malloc(kFrameBytes));
     if (s_fb == nullptr || s_rotated == nullptr) {
         ESP_LOGE(kTag, "framebuffer alloc failed");
         return;
     }
-    memset(s_fb, 0xFF, kFrameBytes);  // start all-white (bit 1 = no drive)
+    memset(s_fb, 0xFF, kFrameBytes + kPaletteBytes);  // start all-white (bit 1 = no drive)
     s_disp = lv_display_create(kWidth, kHeight);
     lv_display_set_color_format(s_disp, LV_COLOR_FORMAT_I1);
     // Stride 50 makes the framebuffer byte-identical to the panel's row
-    // packing; FULL mode requires stride * height <= buffer size (exact).
-    lv_display_set_buffers_with_stride(s_disp, s_fb, nullptr, kFrameBytes,
+    // packing; FULL mode requires stride * height <= buffer size. The extra
+    // kPaletteBytes is LVGL's I1 "palette" header (see constant above).
+    lv_display_set_buffers_with_stride(s_disp, s_fb, nullptr,
+                                       kFrameBytes + kPaletteBytes,
                                        static_cast<uint32_t>(kStride),
                                        LV_DISPLAY_RENDER_MODE_FULL);
     lv_display_set_flush_cb(s_disp, FlushCb);
@@ -102,6 +112,10 @@ void EpdLvglInit(zectrix_epd_handle_t epd) {
 
 lv_display_t* EpdLvglDisplay() {
     return s_disp;
+}
+
+const uint8_t* EpdLvglFrame(bool rotated) {
+    return rotated ? s_rotated : s_fb + kPaletteBytes;
 }
 
 void EpdLvglSetFlip(bool flip) {

@@ -32,6 +32,11 @@ void EpdLvglInit(zectrix_epd_handle_t epd);
 // The LVGL display; screens, groups and styles hang off this.
 lv_display_t* EpdLvglDisplay();
 
+// Debug: pointer to the LVGL-order framebuffer (rotated=false) or the last
+// rotated frame that was pushed to the panel (rotated=true). 15000 bytes,
+// stride 50. Read-only; do not call while the UI task is mid-flush.
+const uint8_t* EpdLvglFrame(bool rotated);
+
 // Mirror of the BusDisplay flip/fast flags. Call EpdLvglRepaint() after
 // changing flip so the next lv_timer_handler() re-pushes rotated.
 void EpdLvglSetFlip(bool flip);

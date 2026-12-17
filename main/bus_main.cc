@@ -23,6 +23,7 @@
 
 #include "hearth_canvas.h"
 #include "zectrix_epd.h"
+#include "epd_lvgl.h"
 
 #include "bus_api.h"
 #include "bus_config.h"
@@ -602,9 +603,63 @@ extern "C" void app_main(void) {
         nullptr, nullptr, nullptr};
     esp_console_cmd_register(&gray4_cmd);
 
+    // LVGL framebuffer debug dump: bus-lvgl-fb [rot] — 'rot' dumps the last
+    // rotated frame that was pushed to the panel, default is LVGL order.
+    static const esp_console_cmd_t lvgl_fb_cmd = {
+        "bus-lvgl-fb", "Dump LVGL framebuffer rows (hex); arg 'rot' = pushed frame",
+        nullptr,
+        +[](int argc, char** argv) -> int {
+            const bool rot = argc > 1 && strcmp(argv[1], "rot") == 0;
+            const uint8_t* fb = EpdLvglFrame(rot);
+            if (fb == nullptr) {
+                printf("no framebuffer\n");
+                return 1;
+            }
+            static const int kRows[] = {0,  4,  5,  6,  13, 14,
+                                        50, 100, 150, 200, 250, 299};
+            const bool all = argc > 1 && strcmp(argv[1], "all") == 0;
+            if (all) {
+                for (int row = 0; row < 300; row++) {
+                    printf("row %3d:", row);
+                    for (int b = 0; b < 50; b++) {
+                        printf(" %02x", fb[row * 50 + b]);
+                    }
+                    printf("\n");
+                }
+                return 0;
+            }
+            for (int row : kRows) {
+                printf("row %3d:", row);
+                for (int b = 0; b < 50; b++) {
+                    printf(" %02x", fb[row * 50 + b]);
+                }
+                printf("\n");
+            }
+            return 0;
+        },
+        nullptr, nullptr, nullptr};
+    esp_console_cmd_register(&lvgl_fb_cmd);
+
+    // LVGL render debug: bus-lvgl-test — known rectangles + label, then dump
+    // the framebuffer with bus-lvgl-fb all to characterize blend artifacts.
+    static const esp_console_cmd_t lvgl_test_cmd = {
+        "bus-lvgl-test", "Render a test screen (rects + label) for blend debug",
+        nullptr,
+        +[](int argc, char** argv) -> int {
+            extern void BusUiTestScreen();
+            BusUiTestScreen();
+            return 0;
+        },
+        nullptr, nullptr, nullptr};
+    esp_console_cmd_register(&lvgl_test_cmd);
+
     RenderSplash("starting...");
     BusDisplaySetFlip(g_config.flip != 0);
     BusDisplaySetFast(g_config.fast != 0);
+    // Sync the LVGL glue too: BusUiStart ran before the config was applied,
+    // so it captured the default (unflipped) flags.
+    EpdLvglSetFlip(g_config.flip != 0);
+    EpdLvglSetFast(g_config.fast != 0);
     if (g_config.flip) {
         // Re-draw the splash the right way up for a flipped mount.
         RenderSplash("starting...");

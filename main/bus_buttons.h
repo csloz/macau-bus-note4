@@ -5,6 +5,7 @@ enum BusKey {
     kKeyUp = 0,
     kKeyDown = 1,
     kKeyOk = 2,
+    kKeyTest = 3,  // debug only: build the LVGL blend-test screen
 };
 
 enum BusKeyEventType {

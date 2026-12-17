@@ -987,7 +987,47 @@ void StopFormActivate() {
     }
 }
 
+// Debug: render a screen of known black rectangles + a label, then inspect
+// with `bus-lvgl-fb all` to characterize LVGL I1 blend artifacts. Posted to
+// the UI task via the event queue; recovers to the menu on the next long OK.
+void BuildTestScreen() {
+    if (g_scr != nullptr) {
+        lv_obj_delete(g_scr);
+        g_scr = nullptr;
+    }
+    g_scr = MakeScreen();
+    struct Rect {
+        int x, y, w, h;
+    };
+    static const Rect kRects[] = {
+        {0, 0, 100, 50},     // A: top-left corner
+        {64, 100, 100, 50},  // B: middle, x aligned to 64
+        {0, 200, 400, 40},   // C: full width
+        {200, 60, 150, 30},  // D: right side
+    };
+    for (const auto& r : kRects) {
+        lv_obj_t* bar = lv_obj_create(g_scr);
+        lv_obj_set_size(bar, r.w, r.h);
+        lv_obj_set_pos(bar, r.x, r.y);
+        StyleBar(bar);
+    }
+    lv_obj_t* lbl = lv_label_create(g_scr);
+    lv_label_set_text(lbl, "Test 123");
+    lv_obj_set_style_text_font(lbl, &font_asc32, 0);
+    lv_obj_set_style_text_color(lbl, lv_color_black(), 0);
+    lv_obj_align(lbl, LV_ALIGN_TOP_LEFT, 150, 150);
+    // Park on Card so a later long-OK rebuilds a real screen (safe recovery).
+    g_page = Page::Card;
+    lv_screen_load(g_scr);
+    lv_timer_handler();  // render + flush synchronously (UI task context)
+    ESP_LOGI(kTag, "test screen rendered");
+}
+
 void HandleEvent(BusKeyEvent ev) {
+    if (ev.key == kKeyTest) {
+        BuildTestScreen();
+        return;
+    }
     if (BusDisplayGetFlip() && ev.type == kPressClick) {
         // Flipped display: the device is mounted 180 degrees, so the
         // physical UP and DOWN buttons swap meaning.
@@ -1016,6 +1056,8 @@ void HandleEvent(BusKeyEvent ev) {
                 break;
             }
             switch (ev.key) {
+                case kKeyTest:  // unreachable: consumed by the top-of-handler hook
+                    break;
                 case kKeyUp:
                     g_menu_sel = (g_menu_sel + kMenuCount - 1) % kMenuCount;
                     UpdateMenu();
@@ -1196,6 +1238,15 @@ void BusUiOpenMenu() {
     BusKeyEvent ev = {kKeyOk, kPressLong};
     Emit(ev);
     ESP_LOGI(kTag, "UI open requested via console");
+}
+
+void BusUiTestScreen() {
+    if (g_events == nullptr) {
+        return;
+    }
+    BusKeyEvent ev = {kKeyTest, kPressClick};
+    Emit(ev);
+    ESP_LOGI(kTag, "test screen requested via console");
 }
 
 void BusUiInjectKey(int key, bool long_press) {

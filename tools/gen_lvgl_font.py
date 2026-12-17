@@ -17,11 +17,12 @@ Format mirrors lv_font_conv: glyph_bitmap blob (MSB-first rows, ceil(w/8)
 stride), glyph_dsc[] with dummy entry 0, cmaps (FORMAT0_TINY for contiguous
 ASCII, SPARSE_TINY for the CJK set), bpp=1.
 
-Baseline contract for font_cjk12: the canvas path draws 12 px glyphs with
-y_base = row_y + 10 (stop list), i.e. glyph top = row_y + 10 - h - y_off.
-LVGL places glyph boxes at line_top + ofs_y, so with line_height 16 and
-base_line 6 (LH - BL = 10) we get ofs_y = 10 - h - y_off — pixel-identical
-to today's canvas rows.
+Baseline contract: base_line = 0 for every font, so LVGL's placement
+(box_top = line_top + (line_height - base_line) - box_h - ofs_y) reduces to
+line_top + line_height - box_h - ofs_y. ASCII glyphs use full-line boxes
+(box_h == line_height, ofs_y == 0) -> box_top == line_top. font_cjk12 keeps
+the canvas row geometry: ofs_y = 12 - h - y_off puts each glyph top at its
+source y_off, pixel-identical to today's canvas rows.
 
 Validation (built in): round-trips every generated glyph bitmap against the
 source grid and checks stop-name codepoint coverage. Exit 1 on any failure.
@@ -263,6 +264,10 @@ static const lv_font_fmt_txt_dsc_t font_dsc = {{
     .bpp = 1,
     .kern_classes = 0,
     .bitmap_format = LV_FONT_FMT_TXT_PLAIN,
+    /* stride=1: each glyph row padded to a byte boundary (matches the
+     * ceil(box_w/8) bytes/row packing below). stride=0 would make LVGL
+     * read rows as bit-packed with no padding -> sheared glyphs. */
+    .stride = 1,
 }};
 
 const lv_font_t {name} = {{
@@ -318,10 +323,14 @@ def main():
     rows, widths = parse_ascii_header()
 
     # --- ASCII fonts (1x/2x/3x), contiguous 0x20..0x7E -------------------
+    # base_line = 0: glyph boxes span the full line (box_h == line_height,
+    # ofs_y == 0), and LVGL places box_top at pos->y + (line_height -
+    # base_line) - box_h - ofs_y == pos->y, so glyph art lands exactly where
+    # the layout expects (label_top + ink offset within the box).
     fails = 0
-    for name, scale, lh, bl, cap, xh in [("font_asc16", 1, 16, 3, 11, 7),
-                                         ("font_asc32", 2, 32, 6, 22, 14),
-                                         ("font_asc48", 3, 48, 9, 33, 21)]:
+    for name, scale, lh, bl, cap, xh in [("font_asc16", 1, 16, 0, 11, 7),
+                                         ("font_asc32", 2, 32, 0, 22, 14),
+                                         ("font_asc48", 3, 48, 0, 33, 21)]:
         glyphs = []
         for i in range(95):
             w, h, data, adv = ascii_glyph(rows, widths, i, scale)
@@ -344,7 +353,7 @@ def main():
           f"maxes {[hex(m) for m in maxes]}")
     print(f"  {len(u8g2)} codepoints (min 0x{min(u8g2):04X}, max 0x{max(u8g2):04X})")
 
-    LH, BL = 16, 6  # LH - BL = 10 == canvas y_base offset for 12 px rows
+    LH, BL = 12, 0  # 12 px glyph boxes fill the line exactly (bl=0 contract)
     glyphs = []
     for cp in sorted(u8g2):
         w, h, x_off, y_off, dx, data = u8g2[cp]

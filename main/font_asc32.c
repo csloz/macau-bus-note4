@@ -596,6 +596,10 @@ static const lv_font_fmt_txt_dsc_t font_dsc = {
     .bpp = 1,
     .kern_classes = 0,
     .bitmap_format = LV_FONT_FMT_TXT_PLAIN,
+    /* stride=1: each glyph row padded to a byte boundary (matches the
+     * ceil(box_w/8) bytes/row packing below). stride=0 would make LVGL
+     * read rows as bit-packed with no padding -> sheared glyphs. */
+    .stride = 1,
 };
 
 const lv_font_t font_asc32 = {
@@ -603,7 +607,7 @@ const lv_font_t font_asc32 = {
     .get_glyph_dsc = lv_font_get_glyph_dsc_fmt_txt,
     .get_glyph_bitmap = lv_font_get_bitmap_fmt_txt,
     .line_height = 32,
-    .base_line = 6,
+    .base_line = 0,
     .cap_height = 22,
     .x_height = 14,
     .subpx = LV_FONT_SUBPX_NONE,
