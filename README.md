@@ -78,6 +78,11 @@ what the next boot uses). Each card carries a small, unobtrusive renderer
 badge ("LVGL" / "CANVAS") in its lower-right corner so you can always tell
 which one is on screen.
 
+<img src="docs/screenshots/lvgl_card.png" width="380"> <img src="docs/screenshots/canvas_card.png" width="380">
+
+*The two arrivals-card renderers — LVGL gray4 (left) and canvas 1-bit
+(right) — each carrying its small renderer badge in the lower-right corner.*
+
 - **Direct 1bpp rendering**: LVGL renders natively into the SSD1683 panel
   format (`LV_COLOR_FORMAT_I1`, full-screen render mode, stride 50 B/row =
   panel layout 1:1). A flush pushes one full e-paper refresh (~1.25 s);
@@ -199,7 +204,8 @@ idf.py -p /dev/ttyACM0 build flash monitor
   flip rotation and OTP ghost-net in flush_cb
 - `components/zectrix_epd`— SSD2683 e-paper driver (ZECTRIX, MIT)
 - `components/hearth_gfx` — 400x300 1bpp canvas + ASCII font (from Hearth)
-- `docs/screenshots/`     — settings UI framebuffer captures (v2.11.0)
+- `docs/screenshots/`     — framebuffer captures: both arrivals cards (LVGL
+  gray4 + canvas 1-bit) and the settings UI screens
 - `tools/gen_stop_assets.py` — regenerates the font subset + stop database
   from `~/macau-bus/data/stops.json` (needs bdfconv from the u8g2 repo and
   `wenquanyi_9pt.bdf`; see the script header)
