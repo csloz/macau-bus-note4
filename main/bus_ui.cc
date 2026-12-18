@@ -64,7 +64,7 @@ constexpr int kStopRowsVisible = 14;
 constexpr int kRouteRowH = 36;
 constexpr int kRouteRowsVisible = 6;
 constexpr int kRouteY0 = 52;
-constexpr int kMenuRowH = 52;
+constexpr int kMenuRowH = 44;  // 5 rows fit above the hint at kHintY=282
 constexpr int kMenuY0 = 52;
 
 // ---------- keyboard cell model (unchanged from the canvas UI) ----------
@@ -162,10 +162,12 @@ void (*g_on_exit)() = nullptr;
 
 // Menu
 int g_menu_sel = 0;
+bool g_reboot_armed = false;  // REBOOT item: first OK arms, second OK confirms
 constexpr const char* kMenuItems[] = {"WIFI SETUP", "BUS STOP",
-                                      "FLIP DISPLAY", "EXIT"};
-constexpr int kMenuCount = 4;
+                                      "FLIP DISPLAY", "REBOOT", "EXIT"};
+constexpr int kMenuCount = 5;
 constexpr int kMenuFlip = 2;
+constexpr int kMenuReboot = 3;
 
 // Wifi list
 BusWifiAp g_aps[15];
@@ -437,6 +439,7 @@ void CycleMode() {
 void ShowPage(Page page);
 
 void BuildMenu() {
+    g_reboot_armed = false;  // fresh menu: REBOOT never starts armed
     g_scr = MakeScreen();
     MakeHeader(g_scr, "SETTINGS");
     for (int i = 0; i < kMenuCount; i++) {
@@ -466,6 +469,8 @@ void UpdateMenu() {
             v = val;
         } else if (i == kMenuFlip) {
             v = BusDisplayGetFlip() ? "ON" : "OFF";
+        } else if (i == kMenuReboot) {
+            v = g_reboot_armed ? "OK=REBOOT?" : "";
         }
         lv_label_set_text(g_menu_values[i], v);
         SetSel(g_menu_rows[i], i == g_menu_sel, 0,
@@ -1361,10 +1366,12 @@ void HandleEvent(const BusUiEvent& src) {
                 case kKeyTest:  // unreachable: consumed by the top-of-handler hook
                     break;
                 case kKeyUp:
+                    g_reboot_armed = false;
                     g_menu_sel = (g_menu_sel + kMenuCount - 1) % kMenuCount;
                     UpdateMenu();
                     break;
                 case kKeyDown:
+                    g_reboot_armed = false;
                     g_menu_sel = (g_menu_sel + 1) % kMenuCount;
                     UpdateMenu();
                     break;
@@ -1381,6 +1388,19 @@ void HandleEvent(const BusUiEvent& src) {
                         EpdLvglSetFlip(g_config->flip != 0);
                         BusConfigSave(*g_config);
                         ShowPage(Page::Menu);
+                    } else if (g_menu_sel == kMenuReboot) {
+                        // Two-step so a mis-tap near EXIT can't reboot:
+                        // first OK arms (value shows OK=REBOOT?), second
+                        // OK restarts. Navigating or rebuilding disarms.
+                        if (!g_reboot_armed) {
+                            g_reboot_armed = true;
+                            UpdateMenu();
+                        } else {
+                            ESP_LOGI(kTag, "reboot requested from menu");
+                            ShowMessage("REBOOTING...", Page::Menu, 10000);
+                            vTaskDelay(pdMS_TO_TICKS(1500));
+                            esp_restart();
+                        }
                     } else {
                         ExitToCard();
                     }
