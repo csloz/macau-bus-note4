@@ -960,21 +960,28 @@ extern "C" esp_err_t zectrix_epd_refresh_full_gray4_2bpp(
     if (!guard.locked()) return ESP_FAIL;
     if (!handle->powered || !handle->controller_ready) return ESP_ERR_INVALID_STATE;
 
-    // The vendor gray4 waveform is absolute and drives from a white base
-    // (code 11 = white is not driven), so establish the OTP-white base first.
-    // If panel tests show the waveform's own record-0 activation phase resets
-    // to white, this base pass could be dropped for speed.
+    // The gray4 waveform drives from a white base (code 11 = white is not
+    // driven), so establish the OTP-white base first. If panel tests show
+    // the waveform's own record-0 activation phase resets to white, this
+    // base pass could be dropped for speed.
     esp_err_t err = handle->PrepareOtpRefresh();
     if (err == ESP_OK) {
         err = handle->DisplayOtpWhiteBase();
     }
     if (err == ESP_OK) {
-        // The vendor waveform carries its own analog parameters (PWR/VCOM/
-        // PLL), so it must go through the full external-waveform init rather
-        // than a LUT-only reload on top of the B/W analog settings.
+        // kGray4Waveform (Stage E candidate): B/W analog config + the
+        // verified B/W black reference for code 00, verified dark/light
+        // grays for codes 01/10, code 11 not driven (holds OTP white).
+        //
+        // Chosen over the vendor production gray4 waveform (06bf953): the
+        // vendor black drive is a long 7-record sequence that renders small
+        // text softer than the B/W card, while code 00 here uses the exact
+        // B/W black drive (same analog + table) — so black matches the crisp
+        // canvas card, and the 01/10 grays keep large-font AA smooth.
+        // Revert to kVendorGray4Waveform here if the grays regress.
         err = handle->InitExternalWaveform(
-            ssd2683_waveform::kVendorGray4Waveform.data(),
-            ssd2683_waveform::kVendorGray4Waveform.size());
+            ssd2683_waveform::kGray4Waveform.data(),
+            ssd2683_waveform::kGray4Waveform.size());
         if (err == ESP_OK) handle->external_waveform = 3;
     }
     if (err == ESP_OK) err = handle->WriteGray4Frame(framebuffer);
