@@ -796,6 +796,12 @@ extern "C" void app_main(void) {
     }
 
     if (configured) {
+        // Land on the configured card renderer: the LVGL card (default) or
+        // the production canvas card. BusUiCardMode is async (the UI task
+        // shows the page); the first UpdateOnce below fills it with data.
+        if (g_config.card_lvgl) {
+            BusUiCardMode(true);
+        }
         const esp_err_t wifi = BusWifiStart(g_config.ssid, g_config.password,
                                             pdMS_TO_TICKS(20000));
         BusWebStart(&g_config);

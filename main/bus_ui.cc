@@ -64,7 +64,7 @@ constexpr int kStopRowsVisible = 14;
 constexpr int kRouteRowH = 36;
 constexpr int kRouteRowsVisible = 6;
 constexpr int kRouteY0 = 52;
-constexpr int kMenuRowH = 44;  // 5 rows fit above the hint at kHintY=282
+constexpr int kMenuRowH = 36;  // 6 rows fit above the hint at kHintY=282
 constexpr int kMenuY0 = 52;
 
 // ---------- keyboard cell model (unchanged from the canvas UI) ----------
@@ -164,10 +164,12 @@ void (*g_on_exit)() = nullptr;
 int g_menu_sel = 0;
 bool g_reboot_armed = false;  // REBOOT item: first OK arms, second OK confirms
 constexpr const char* kMenuItems[] = {"WIFI SETUP", "BUS STOP",
-                                      "FLIP DISPLAY", "REBOOT", "EXIT"};
-constexpr int kMenuCount = 5;
+                                      "FLIP DISPLAY", "CARD", "REBOOT",
+                                      "EXIT"};
+constexpr int kMenuCount = 6;
 constexpr int kMenuFlip = 2;
-constexpr int kMenuReboot = 3;
+constexpr int kMenuCard = 3;
+constexpr int kMenuReboot = 4;
 
 // Wifi list
 BusWifiAp g_aps[15];
@@ -469,6 +471,8 @@ void UpdateMenu() {
             v = val;
         } else if (i == kMenuFlip) {
             v = BusDisplayGetFlip() ? "ON" : "OFF";
+        } else if (i == kMenuCard) {
+            v = g_card_lvgl ? "LVGL" : "CANVAS";
         } else if (i == kMenuReboot) {
             v = g_reboot_armed ? "OK=REBOOT?" : "";
         }
@@ -1388,6 +1392,24 @@ void HandleEvent(const BusUiEvent& src) {
                         EpdLvglSetFlip(g_config->flip != 0);
                         BusConfigSave(*g_config);
                         ShowPage(Page::Menu);
+                    } else if (g_menu_sel == kMenuCard) {
+                        // Toggle canvas <-> LVGL card renderer, persist the
+                        // choice, and show the card in the new mode.
+                        g_config->card_lvgl = g_config->card_lvgl ? 0 : 1;
+                        BusConfigSave(*g_config);
+                        ESP_LOGI(kTag, "card renderer -> %s",
+                                 g_config->card_lvgl ? "lvgl" : "canvas");
+                        if (g_config->card_lvgl) {
+                            g_card_lvgl = true;
+                            g_active = true;
+                            ShowPage(Page::BusCard);   // LVGL card page
+                            if (g_on_exit != nullptr) {
+                                g_on_exit();           // NotifyRefresh: fill it
+                            }
+                        } else {
+                            g_card_lvgl = false;
+                            ExitToCard();              // canvas card
+                        }
                     } else if (g_menu_sel == kMenuReboot) {
                         // Two-step so a mis-tap near EXIT can't reboot:
                         // first OK arms (value shows OK=REBOOT?), second

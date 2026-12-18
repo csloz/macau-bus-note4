@@ -138,6 +138,10 @@ esp_err_t BusConfigLoad(BusConfig* out) {
     if (nvs_get_u8(handle, "fast", &fast) == ESP_OK) {
         out->fast = fast ? 1 : 0;
     }
+    uint8_t card_lvgl = 0;
+    if (nvs_get_u8(handle, "card_lvgl", &card_lvgl) == ESP_OK) {
+        out->card_lvgl = card_lvgl ? 1 : 0;
+    }
     nvs_close(handle);
     return ESP_OK;
 }
@@ -154,6 +158,7 @@ esp_err_t BusConfigSave(const BusConfig& config) {
     nvs_set_str(handle, "route", config.route);
     nvs_set_u8(handle, "flip", config.flip ? 1 : 0);
     nvs_set_u8(handle, "fast", config.fast ? 1 : 0);
+    nvs_set_u8(handle, "card_lvgl", config.card_lvgl ? 1 : 0);
     err = nvs_commit(handle);
     nvs_close(handle);
     return err;

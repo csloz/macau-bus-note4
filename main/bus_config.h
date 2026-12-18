@@ -12,6 +12,7 @@ struct BusConfig {
     char route[8] = {};   // hero route shown in the header (e.g. "51A")
     int flip = 0;         // 1 = display rotated 180deg, UP/DOWN swapped
     int fast = 0;         // 1 = fast e-paper waveform (snappier, more ghosting)
+    int card_lvgl = 1;    // 1 = LVGL card renderer (default), 0 = canvas card
 };
 
 esp_err_t BusConfigLoad(BusConfig* out);
