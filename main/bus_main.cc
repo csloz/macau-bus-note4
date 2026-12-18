@@ -558,6 +558,14 @@ extern "C" void app_main(void) {
     ESP_ERROR_CHECK(zectrix_epd_new(&epd_cfg, &g_epd));
     BusDisplayInit(g_epd);
 
+    // Read the mount orientation before anything can paint: the UI task,
+    // the splash and every later frame must come up the right way up in one
+    // shot — no upside-down boot screen followed by a flip re-draw. Config
+    // (incl. flip) is loaded above; these setters are plain globals, safe
+    // before LVGL init, so BusUiStart captures the correct flags too.
+    BusDisplaySetFlip(g_config.flip != 0);
+    EpdLvglSetFlip(g_config.flip != 0);
+
     g_loop_events = xEventGroupCreate();
     ESP_ERROR_CHECK(g_loop_events ? ESP_OK : ESP_ERR_NO_MEM);
 
@@ -772,17 +780,12 @@ extern "C" void app_main(void) {
         nullptr, nullptr, nullptr};
     esp_console_cmd_register(&lvgl_test_cmd);
 
+    // Flip was already applied before BusUiStart/splash (see BusDisplayInit
+    // above), so the splash comes up the right way up in one shot — no
+    // re-draw. Only the refresh-speed flags are applied here.
     RenderSplash("starting...");
-    BusDisplaySetFlip(g_config.flip != 0);
     BusDisplaySetFast(g_config.fast != 0);
-    // Sync the LVGL glue too: BusUiStart ran before the config was applied,
-    // so it captured the default (unflipped) flags.
-    EpdLvglSetFlip(g_config.flip != 0);
     EpdLvglSetFast(g_config.fast != 0);
-    if (g_config.flip) {
-        // Re-draw the splash the right way up for a flipped mount.
-        RenderSplash("starting...");
-    }
 
     BusPowerInit();
 
