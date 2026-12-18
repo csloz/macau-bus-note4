@@ -42,6 +42,22 @@ const uint8_t* EpdLvglFrame(bool rotated);
 void EpdLvglSetFlip(bool flip);
 void EpdLvglSetFast(bool fast);
 
+// Gray (4-level) card mode: switches the display between the I1 framebuffer
+// (1bpp — menu/settings pages, fast/OTP waveforms) and an L8 framebuffer
+// (8-bit luminance; the flush quantizes it to the panel's four gray4 levels,
+// packs 2bpp and pushes the vendor gray4 waveform, which the driver
+// pre-flashes to an OTP-white base so consecutive frames are safe).
+// Idempotent — call from the UI task before building the page that needs
+// the mode; the next lv_timer_handler() renders and pushes in it. All other
+// pages stay 1bpp.
+void EpdLvglSetGrayMode(bool on);
+bool EpdLvglIsGray();
+
+// Debug: the packed 2bpp gray frame (30,000 bytes, stride 100, 4 px/byte,
+// leftmost pixel in the top two bits, codes 0=black..3=white) exactly as
+// last pushed to the panel. nullptr when gray mode is off.
+const uint8_t* EpdLvglGrayFrame(bool rotated);
+
 // Force a full repaint: invalidates the whole screen so the next
 // lv_timer_handler() renders and pushes it.
 void EpdLvglRepaint();

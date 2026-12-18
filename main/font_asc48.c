@@ -1131,8 +1131,8 @@ static const lv_font_fmt_txt_dsc_t font_dsc = {
     .kern_classes = 0,
     .bitmap_format = LV_FONT_FMT_TXT_PLAIN,
     /* stride=1: each glyph row padded to a byte boundary (matches the
-     * ceil(box_w/8) bytes/row packing below). stride=0 would make LVGL
-     * read rows as bit-packed with no padding -> sheared glyphs. */
+     * ceil(box_w*bpp/8) bytes/row packing below). stride=0 would make
+     * LVGL read rows as bit-packed with no padding -> sheared glyphs. */
     .stride = 1,
 };
 

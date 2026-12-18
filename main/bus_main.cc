@@ -669,13 +669,30 @@ extern "C" void app_main(void) {
         nullptr, nullptr, nullptr};
     esp_console_cmd_register(&gray4_cmd);
 
-    // LVGL framebuffer debug dump: bus-lvgl-fb [rot] — 'rot' dumps the last
-    // rotated frame that was pushed to the panel, default is LVGL order.
+    // LVGL framebuffer debug dump: bus-lvgl-fb [rot|all|gray] — 'rot' dumps
+    // the last rotated frame that was pushed to the panel, 'all' every row
+    // of the I1 frame, 'gray' the 30 KB I2 frame (100 B/row, 4 px/byte,
+    // 0=black..3=white) while gray mode is on. Default: 12 sample rows.
     static const esp_console_cmd_t lvgl_fb_cmd = {
-        "bus-lvgl-fb", "Dump LVGL framebuffer rows (hex); arg 'rot' = pushed frame",
+        "bus-lvgl-fb", "Dump LVGL fb rows; 'rot'=pushed, 'all'=I1 rows, 'gray'=I2 frame",
         nullptr,
         +[](int argc, char** argv) -> int {
             const bool rot = argc > 1 && strcmp(argv[1], "rot") == 0;
+            if (argc > 1 && strcmp(argv[1], "gray") == 0) {
+                const uint8_t* gfb = EpdLvglGrayFrame(rot);
+                if (gfb == nullptr) {
+                    printf("no gray frame (gray mode off)\n");
+                    return 1;
+                }
+                for (int row = 0; row < 300; row++) {
+                    printf("row %3d:", row);
+                    for (int b = 0; b < 100; b++) {
+                        printf(" %02x", gfb[row * 100 + b]);
+                    }
+                    printf("\n");
+                }
+                return 0;
+            }
             const uint8_t* fb = EpdLvglFrame(rot);
             if (fb == nullptr) {
                 printf("no framebuffer\n");

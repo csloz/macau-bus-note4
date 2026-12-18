@@ -13,7 +13,9 @@ extern const lv_font_t font_asc48;
 extern const lv_font_t font_cjk12;
 // Modern sans-serif UI fonts (TTF source, weight 400): printable
 // ASCII + middle dot, bullet, guillemet, left arrow, down triangle.
-// Full-line-box contract like the ASCII fonts.
+// Full-line-box contract like the ASCII fonts. ui48/ui88 are 4bpp
+// antialiased (16 coverage levels) for smooth edges in gray mode;
+// ui12/16/24 stay 1bpp.
 extern const lv_font_t font_ui12;
 extern const lv_font_t font_ui16;
 extern const lv_font_t font_ui24;

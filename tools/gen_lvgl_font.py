@@ -110,6 +110,10 @@ TTF_CANDIDATES = [
 ]
 UI_SIZES = [("font_ui12", 12), ("font_ui16", 16), ("font_ui24", 24),
             ("font_ui48", 48), ("font_ui88", 88)]
+# Large fonts get 4bpp antialiased glyphs (16 coverage levels, MSB-first,
+# ceil(w*4/8) bytes/row) so the card's gray4 mode can render smooth edges;
+# small fonts stay 1bpp (they look best binary at that size).
+UI_BPP = {"font_ui48": 4, "font_ui88": 4}
 # Symbols used by the redesigned settings UI: · • › ← ▼ (dropdown caret).
 # Symbols the source renders as .notdef are dropped automatically.
 UI_SYMBOLS = [0x00B7, 0x2022, 0x203A, 0x2190, 0x25BC]
@@ -141,12 +145,15 @@ def _ink_bbox(img):
     return min(xs), min(ys), max(xs), max(ys)
 
 
-def ttf_glyph(font, cp, lh):
-    """Render one codepoint 1-bit in the full-line-box convention: the box
+def ttf_glyph(font, cp, lh, bpp=1):
+    """Render one codepoint in the full-line-box convention: the box
     spans the whole line (box_h == lh, ofs_y == 0) so LVGL places box_top at
     the line top; horizontally cropped to the ink with ofs_x = left bearing.
     Baseline-anchored rendering keeps baselines consistent across glyphs.
-    Returns (w, h, x_off, ofs_y, adv, data); empty glyph -> (0, 0, 0, 0, adv)."""
+    bpp=1: binary ink (threshold 128). bpp=4: antialiased — glyph value is
+    the ink coverage 0..15 (PIL renders grayscale), MSB-first 4-bit slots,
+    stride = ceil(w*4/8). Returns (w, h, x_off, ofs_y, adv, data);
+    empty glyph -> (0, 0, 0, 0, adv)."""
     from PIL import Image, ImageDraw
     ch = chr(cp)
     asc, _desc = font.getmetrics()
@@ -155,15 +162,20 @@ def ttf_glyph(font, cp, lh):
     img = Image.new("L", (adv + 2 * pad, lh + 2 * pad), 255)
     d = ImageDraw.Draw(img)
     d.text((pad, asc + pad), ch, font=font, fill=0, anchor="ls")
-    img = img.point(lambda p: 0 if p < 128 else 255)
-    bbox = _ink_bbox(img)
+    if bpp == 1:
+        img = img.point(lambda p: 0 if p < 128 else 255)
+        bbox = _ink_bbox(img)
+    else:
+        # AA box spans every pixel with any ink (px < 255) so the halo is
+        # not clipped; values come from the un-thresholded image.
+        bbox = _ink_bbox(img.point(lambda p: 0 if p < 255 else 255))
     if bbox is None:
         return (0, 0, 0, 0, adv, b"")
     l, _t, r, _b = bbox
     x0 = l
     x1 = r + 1
     w = x1 - x0
-    stride = (w + 7) // 8
+    stride = (w + 7) // 8 if bpp == 1 else (w * bpp + 7) // 8
     data = bytearray(stride * lh)
     raw = img.tobytes()
     W = img.size[0]
@@ -171,9 +183,17 @@ def ttf_glyph(font, cp, lh):
         cy = pad + yy  # line top sits at canvas y=pad (baseline at asc+pad)
         if cy >= img.size[1]:
             break
+        row = yy * stride
         for xx in range(x0, x1):
-            if raw[cy * W + xx] == 0:
-                data[yy * stride + ((xx - x0) >> 3)] |= 1 << (7 - ((xx - x0) & 7))
+            px = raw[cy * W + xx]
+            if bpp == 1:
+                if px == 0:
+                    data[row + ((xx - x0) >> 3)] |= 1 << (7 - ((xx - x0) & 7))
+            else:
+                v = (255 - px) >> (8 - bpp)  # coverage 0..2^bpp-1
+                if v:
+                    bitpos = (xx - x0) * bpp
+                    data[row + (bitpos >> 3)] |= v << (bpp - (bitpos & 7))
     return (w, lh, l - pad, 0, adv, bytes(data))
 
 
@@ -361,12 +381,12 @@ static const lv_font_fmt_txt_dsc_t font_dsc = {{
     .kern_dsc = NULL,
     .kern_scale = 16,
     .cmap_num = {cmap_num},
-    .bpp = 1,
+    .bpp = {bpp},
     .kern_classes = 0,
     .bitmap_format = LV_FONT_FMT_TXT_PLAIN,
     /* stride=1: each glyph row padded to a byte boundary (matches the
-     * ceil(box_w/8) bytes/row packing below). stride=0 would make LVGL
-     * read rows as bit-packed with no padding -> sheared glyphs. */
+     * ceil(box_w*bpp/8) bytes/row packing below). stride=0 would make
+     * LVGL read rows as bit-packed with no padding -> sheared glyphs. */
     .stride = 1,
 }};
 
@@ -387,7 +407,7 @@ const lv_font_t {name} = {{
 
 
 def emit_c(path, name, glyphs, cmaps_text, extra_text, line_height, base_line,
-           cap_height, x_height):
+           cap_height, x_height, bpp=1):
     """glyphs: (cp, w, h, x_off, ofs_y, adv, data) sorted by cp."""
     n_cmaps = sum(1 for line in cmaps_text if ".range_start" in line)
     blob = bytearray()
@@ -414,7 +434,8 @@ def emit_c(path, name, glyphs, cmaps_text, extra_text, line_height, base_line,
     out.append("};\n")
     out.append(FONT_FTR.format(
         cmap_num=n_cmaps, name=name, line_height=line_height,
-        base_line=base_line, cap_height=cap_height, x_height=x_height))
+        base_line=base_line, cap_height=cap_height, x_height=x_height,
+        bpp=bpp))
     path.write_text("".join(out))
     return len(blob), len(glyphs)
 
@@ -493,11 +514,12 @@ def main():
         font, ttf_name = load_ui_font(size)
         asc, desc = font.getmetrics()
         lh = asc + desc + 2
-        notdef = ttf_glyph(font, 0xFFFF, lh)
+        bpp = UI_BPP.get(name, 1)
+        notdef = ttf_glyph(font, 0xFFFF, lh, bpp)
         glyphs = []
         syms = []
         for cp in list(range(0x20, 0x7F)) + UI_SYMBOLS:
-            g = ttf_glyph(font, cp, lh)
+            g = ttf_glyph(font, cp, lh, bpp)
             if cp >= 0x7F:
                 # Drop symbols the source renders as .notdef.
                 if g == notdef or (g[0] == 0 and notdef[0] == 0):
@@ -534,8 +556,8 @@ def main():
             ]
         cap, xh = ttf_metrics(font, lh)
         n, ng = emit_c(ROOT / "main" / f"{name}.c", name, glyphs, cmaps, extra,
-                       lh, 0, cap, xh)
-        print(f"{name}: {ng} glyphs ({size}px {ttf_name}, lh={lh}), "
+                       lh, 0, cap, xh, bpp)
+        print(f"{name}: {ng} glyphs ({size}px {ttf_name}, lh={lh}, bpp={bpp}), "
               f"{n} bitmap bytes, cap={cap} xh={xh}, "
               f"syms={[hex(s) for s in syms]}")
 
@@ -554,7 +576,9 @@ def main():
         "extern const lv_font_t font_cjk12;\n"
         "// Modern sans-serif UI fonts (TTF source, weight 400): printable\n"
         "// ASCII + middle dot, bullet, guillemet, left arrow, down triangle.\n"
-        "// Full-line-box contract like the ASCII fonts.\n"
+        "// Full-line-box contract like the ASCII fonts. ui48/ui88 are 4bpp\n"
+        "// antialiased (16 coverage levels) for smooth edges in gray mode;\n"
+        "// ui12/16/24 stay 1bpp.\n"
         "extern const lv_font_t font_ui12;\n"
         "extern const lv_font_t font_ui16;\n"
         "extern const lv_font_t font_ui24;\n"

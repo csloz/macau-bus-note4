@@ -957,6 +957,11 @@ void ShowPage(Page page) {
         lv_obj_delete(g_scr);
         g_scr = nullptr;
     }
+    // The LVGL bus card renders in 4-level gray (I2 + gray4 waveform); every
+    // other page stays 1bpp. Idempotent — the 5-min card refresh re-renders
+    // without re-switching. Must run before BuildCard so the render below
+    // uses the new format; the flush pushes gray4 or 1bpp accordingly.
+    EpdLvglSetGrayMode(page == Page::BusCard);
     switch (page) {
         case Page::Menu:
             BuildMenu();
