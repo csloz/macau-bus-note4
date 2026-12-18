@@ -390,6 +390,13 @@ void RenderCard(const BusView& view, const Weather* wx, const char* stop,
     DrawSmall(12, 276, alson, 12 + alson_max, false);
     DrawSmall(sx, 276, statline, sx + stat_w + 1, false);
 
+    // Renderer badge: small, unobtrusive, right side above the footer rule.
+    {
+        const char* badge = "CANVAS";
+        const int bw = g_canvas.TextWidth(badge, 1);
+        g_canvas.Text(w - 16 - bw, 202, badge, 1, false);
+    }
+
     // --- Border ---
     g_canvas.Rect(0, 0, w, HearthCanvas::kHeight, true);
     Paint();

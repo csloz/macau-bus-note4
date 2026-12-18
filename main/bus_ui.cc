@@ -472,7 +472,7 @@ void UpdateMenu() {
         } else if (i == kMenuFlip) {
             v = BusDisplayGetFlip() ? "ON" : "OFF";
         } else if (i == kMenuCard) {
-            v = g_card_lvgl ? "LVGL" : "CANVAS";
+            v = g_config->card_lvgl ? "LVGL" : "CANVAS";
         } else if (i == kMenuReboot) {
             v = g_reboot_armed ? "OK=REBOOT?" : "";
         }
@@ -888,6 +888,11 @@ void BuildCard() {
         lv_obj_t* r = MakeLabel(scr, rh, &font_ui16);
         lv_obj_align(r, LV_ALIGN_TOP_RIGHT, -16, 168);
     }
+
+    // Renderer badge: small gray mark, right side above the footer rule.
+    lv_obj_t* badge = MakeLabel(scr, "LVGL", &font_ui12);
+    lv_obj_set_style_text_color(badge, lv_color_hex(0x707070), 0);
+    lv_obj_align(badge, LV_ALIGN_TOP_RIGHT, -16, 198);
 
     // --- Footer: 2px rule, NEXT line, ALSO + status (canvas geometry) ---
     lv_obj_t* rule = lv_obj_create(scr);
