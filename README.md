@@ -48,6 +48,11 @@ OK to open, hold OK to back out one level):
   - Pick STOP → ROUTE → **OK** saves and reboots; **CANCEL** backs out with
     nothing saved. The bilingual stop name is shown on the form as you go.
 - **FLIP DISPLAY** — toggles 180° panel rotation (UP/DOWN swap to match).
+- **CARD** — picks the arrivals-card renderer: **LVGL** (the modern gray
+  4-level card, the default) or **CANVAS** (the fast 1-bit path). The choice
+  is saved and used on the next boot.
+- **REBOOT** — two-step restart: OK once arms it (the row shows
+  "OK=REBOOT?"), OK again restarts the board; any other key disarms.
 - **EXIT** — back to the arrivals card (repaints immediately).
 
 ### The settings UI runs on LVGL 9
@@ -55,8 +60,23 @@ OK to open, hold OK to back out one level):
 Since v2.11.0 the seven interactive screens (menu, wifi list, password
 keyboard, stop form, stop list, route list, messages) are **LVGL 9.6
 screens built from styled widgets** — they replaced the hand-rolled canvas
-painting of earlier versions. The arrivals card itself is unchanged (it
-stays on the fast canvas path).
+painting of earlier versions.
+
+The arrivals card now has **two renderers**, chosen from the **CARD** menu
+item and persisted across boots:
+
+- **LVGL card** (the default) — the same information architecture drawn with
+  the LVGL UI kit and Noto fonts in **gray4** (4-level grayscale): the large
+  hero/route fonts are anti-aliased for smooth curves while the 12/16/24 px
+  text stays crisp. A full repaint takes ~2 s.
+- **Canvas card** — the original fast 1-bit path, kept for the quickest
+  repaints.
+
+Long-press OK on the LVGL card flips to the canvas card as a quick
+side-by-side comparison; the **CARD** menu item is the persistent switch (and
+what the next boot uses). Each card carries a small, unobtrusive renderer
+badge ("LVGL" / "CANVAS") in its lower-right corner so you can always tell
+which one is on screen.
 
 - **Direct 1bpp rendering**: LVGL renders natively into the SSD1683 panel
   format (`LV_COLOR_FORMAT_I1`, full-screen render mode, stride 50 B/row =
@@ -159,7 +179,8 @@ idf.py -p /dev/ttyACM0 build flash monitor
 
 - `main/bus_main.cc`      — app flow, Quote/0-style card rendering, update loop
 - `main/bus_ui.cc/.h`     — LVGL 9 settings UI: 7 screens (menu, wifi list,
-  password keyboard, stop form, stop list, route list, messages) + event queue
+  password keyboard, stop form, stop list, route list, messages), the LVGL
+  gray4 arrivals card, and the key-event queue
 - `main/bus_api.cc/.h`    — DSAT HTTP + cJSON parsing, ETA math, weather
 - `main/bus_config.cc/.h` — NVS config (ssid/pass/stop/route) + console commands
 - `main/bus_wifi.cc/.h`   — Wi-Fi STA bring-up
@@ -173,8 +194,9 @@ idf.py -p /dev/ttyACM0 build flash monitor
   TTF via Pillow) with round-trip + coverage validation
 - `main/u8g2_font.cc/.h`, `main/u8g2_font_macau.c/.h` — compact u8g2-format
   WenQuanYi 12px CJK font (15 KB) + decoder; canvas-path Chinese text
-- `components/epd_lvgl`   — LVGL↔SSD1683 glue: I1 FULL-render framebuffer
-  (+8 B palette header), flip rotation and OTP ghost-net in flush_cb
+- `components/epd_lvgl`   — LVGL↔SSD1683 glue: I1 FULL-render framebuffer for
+  the settings UI plus an L8/gray4 path (quantize + pack) for the card, with
+  flip rotation and OTP ghost-net in flush_cb
 - `components/zectrix_epd`— SSD2683 e-paper driver (ZECTRIX, MIT)
 - `components/hearth_gfx` — 400x300 1bpp canvas + ASCII font (from Hearth)
 - `docs/screenshots/`     — settings UI framebuffer captures (v2.11.0)
