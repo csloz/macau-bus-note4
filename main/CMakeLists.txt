@@ -4,6 +4,7 @@ idf_component_register(
          "u8g2_font_macau.c" "bus_power.cc" "bus_web.cc"
          "font_asc16.c" "font_asc32.c" "font_asc48.c" "font_cjk12.c"
          "font_ui12.c" "font_ui16.c" "font_ui24.c"
+         "font_ui48.c" "font_ui88.c"
     INCLUDE_DIRS "."
     REQUIRES hearth_gfx zectrix_epd epd_lvgl
     PRIV_REQUIRES nvs_flash esp_wifi esp_netif esp_http_client esp_http_server

@@ -2,6 +2,7 @@
 // editor, and route picker, driven by the three NOTE4 keys.
 #pragma once
 
+#include "bus_api.h"  // BusView / Weather in the card snapshot
 #include "bus_config.h"
 
 // Starts the UI task. The UI paints to the shared display; while a page other
@@ -25,3 +26,35 @@ void BusUiTestScreen();
 void BusUiState(char* out, int out_len);
 
 bool BusUiActive();
+
+// ---------- LVGL bus card (review page ahead of the canvas-card swap) ----------
+
+// Everything one render of the LVGL bus card needs. The main task fills
+// this after each fetch and pushes it to the UI task through the event
+// queue by value — the UI never reads main-task state directly, so there
+// is no shared-state tearing.
+struct BusCardSnapshot {
+    BusView view;         // live arrival data for the configured route/stop
+    Weather wx;           // weather block (wx.valid gates it)
+    char stop[8];         // configured stop code (header)
+    char also[96];        // other routes at the stop (footer "ALSO:" line)
+    char updated[16];     // header clock (NowString output)
+    char status[40];      // footer status line (g_status)
+    char ip[24];          // status strip: Wi-Fi IP or empty = "NO WIFI"
+    int rssi;             // status strip: dBm, 0 = unknown
+    char batt[16];        // status strip: "95% FULL" / "95% CHG" / "95%"
+    char clock[24];       // status strip: "THU 17 DEC 17:45"
+};
+
+// Hand the UI task fresh card data. If the LVGL card page is on screen it
+// rebuilds + flushes; otherwise the snapshot is kept for when it shows.
+void BusUiPushCard(const BusCardSnapshot& snap);
+
+// Switch the display between the canvas bus card (on=false, the production
+// default) and the LVGL card page (on=true, a review hatch until the LVGL
+// card replaces the canvas one). Must be called with the UI task running.
+void BusUiCardMode(bool on);
+
+// True while the LVGL card review mode is active (main loop: feed the card
+// via BusUiPushCard instead of painting the canvas card).
+bool BusUiCardLvgl();

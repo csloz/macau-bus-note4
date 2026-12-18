@@ -108,7 +108,8 @@ TTF_CANDIDATES = [
     ("/mnt/c/Windows/Fonts/NotoSansSC-VF.ttf", 400),
     ("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", None),
 ]
-UI_SIZES = [("font_ui12", 12), ("font_ui16", 16), ("font_ui24", 24)]
+UI_SIZES = [("font_ui12", 12), ("font_ui16", 16), ("font_ui24", 24),
+            ("font_ui48", 48), ("font_ui88", 88)]
 # Symbols used by the redesigned settings UI: · • › ← ▼ (dropdown caret).
 # Symbols the source renders as .notdef are dropped automatically.
 UI_SYMBOLS = [0x00B7, 0x2022, 0x203A, 0x2190, 0x25BC]
@@ -556,7 +557,9 @@ def main():
         "// Full-line-box contract like the ASCII fonts.\n"
         "extern const lv_font_t font_ui12;\n"
         "extern const lv_font_t font_ui16;\n"
-        "extern const lv_font_t font_ui24;\n")
+        "extern const lv_font_t font_ui24;\n"
+        "extern const lv_font_t font_ui48;\n"
+        "extern const lv_font_t font_ui88;\n")
 
     # --- validation -------------------------------------------------------
     # 1. ASCII round-trip: unpack generated bitmaps, compare to source bits.

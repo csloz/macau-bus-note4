@@ -125,10 +125,11 @@ int SmallWidth(const char* s) {
     return u8g2font::TextWidth(kSmallFont, s);
 }
 
-// Thin status strip along the very bottom: IP + signal, battery, date/time.
-void RenderStatusBar() {
-    const int w = HearthCanvas::kWidth;
-    char ip[24] = "";
+// Status-strip data (IP, RSSI, battery, date/time) — shared by the canvas
+// strip and the LVGL card snapshot. Main task only; ~1 ms of driver calls.
+void FillStatusBarData(char (&ip)[24], int& rssi, char (&batt)[16],
+                       char (&clock_str)[24]) {
+    ip[0] = '\0';
     esp_netif_t* netif = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
     if (netif != nullptr) {
         esp_netif_ip_info_t info = {};
@@ -138,14 +139,14 @@ void RenderStatusBar() {
         }
     }
     wifi_ap_record_t ap = {};
-    int rssi = 0;
+    rssi = 0;
     if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) {
         rssi = ap.rssi;
     }
 
     BusPowerState pwr;
     const bool batt_ok = BusPowerRead(&pwr);
-    char batt[16] = "";
+    batt[0] = '\0';
     if (batt_ok) {
         if (pwr.full) {
             std::snprintf(batt, sizeof(batt), "%u%% FULL", pwr.percent);
@@ -165,13 +166,22 @@ void RenderStatusBar() {
     static const char* const kMonths[] = {"JAN", "FEB", "MAR", "APR",
                                           "MAY", "JUN", "JUL", "AUG",
                                           "SEP", "OCT", "NOV", "DEC"};
-    char clock_str[24];
     std::snprintf(clock_str, sizeof(clock_str), "%s %d %s %02d:%02d",
                   kDays[local.tm_wday], local.tm_mday,
                   kMonths[local.tm_mon], local.tm_hour, local.tm_min);
 
     ESP_LOGI(kTag, "statusbar: ip=\"%s\" rssi=%d batt=\"%s\" (%s) clock=\"%s\"",
              ip, rssi, batt, batt_ok ? "ok" : "invalid", clock_str);
+}
+
+// Thin status strip along the very bottom: IP + signal, battery, date/time.
+void RenderStatusBar() {
+    const int w = HearthCanvas::kWidth;
+    char ip[24];
+    int rssi = 0;
+    char batt[16];
+    char clock_str[24];
+    FillStatusBarData(ip, rssi, batt, clock_str);
 
     const int y_base = 294;
     int x = 8;
@@ -314,7 +324,10 @@ void RenderCard(const BusView& view, const Weather* wx, const char* stop,
     g_canvas.Text(16, 88, num, hero_scale, false);
     if (unit[0]) {
         const int ux = 16 + g_canvas.TextWidth(num, hero_scale) + 10;
-        g_canvas.Text(ux, 88 + 16 * hero_scale - 32, unit, 2, false);
+        // Bottom-align the unit's INK with the number's ink: the 8x16 font's
+        // glyphs occupy rows 2..12 of the cell, so ink bottoms sit at
+        // y + 13*scale for both (number at scale hero_scale, unit at scale 2).
+        g_canvas.Text(ux, 88 + 13 * hero_scale - 26, unit, 2, false);
     }
     g_canvas.Text(16, 190, sub, 2, false);
 
@@ -379,6 +392,22 @@ void RenderCard(const BusView& view, const Weather* wx, const char* stop,
     // --- Border ---
     g_canvas.Rect(0, 0, w, HearthCanvas::kHeight, true);
     Paint();
+}
+
+// Assemble the LVGL card snapshot from the latest fetch + status-strip
+// data. Only used while the LVGL card review mode is active (main task);
+// the UI task renders it via the event queue.
+BusCardSnapshot BuildCardSnapshot(const BusView& view, const Weather& wx,
+                                  const char* also_routes) {
+    BusCardSnapshot snap = {};
+    snap.view = view;
+    snap.wx = wx;
+    std::snprintf(snap.stop, sizeof(snap.stop), "%s", g_config.stop);
+    std::snprintf(snap.also, sizeof(snap.also), "%s", also_routes);
+    std::snprintf(snap.updated, sizeof(snap.updated), "%s", g_updated);
+    std::snprintf(snap.status, sizeof(snap.status), "%s", g_status);
+    FillStatusBarData(snap.ip, snap.rssi, snap.batt, snap.clock);
+    return snap;
 }
 
 // Other routes serving the stop (from the static stop database).
@@ -490,7 +519,13 @@ void UpdateOnce(bool background = false) {
 
     char also[96];
     AlsoRoutes(g_config.stop, view.route, also, sizeof(also));
-    RenderCard(view, wx.valid ? &wx : nullptr, g_config.stop, also);
+    if (BusUiCardLvgl()) {
+        // LVGL card review mode: hand the data to the UI task, which
+        // renders and flushes the card screen itself (no canvas paint).
+        BusUiPushCard(BuildCardSnapshot(view, wx, also));
+    } else {
+        RenderCard(view, wx.valid ? &wx : nullptr, g_config.stop, also);
+    }
 }
 
 void SntpInit() {
@@ -579,6 +614,37 @@ extern "C" void app_main(void) {
             nullptr, nullptr, nullptr};
     esp_console_cmd_register(&page_cmd);
 
+    // LVGL bus card review hatch: 'lvgl' shows the card rendered by LVGL
+    // (fed live by the update loop); 'canvas' returns to the production
+    // canvas card. Long-OK on the LVGL card also returns to canvas.
+    static const esp_console_cmd_t card_cmd = {
+        "bus-card", "Bus card renderer: lvgl | canvas", nullptr,
+        +[](int argc, char** argv) -> int {
+            if (argc < 2) {
+                printf("bus card mode: %s\nusage: bus-card lvgl|canvas\n",
+                       BusUiCardLvgl() ? "lvgl" : "canvas");
+                return 0;
+            }
+            if (strcmp(argv[1], "lvgl") == 0) {
+                if (BusUiActive() && !BusUiCardLvgl()) {
+                    printf("settings UI is open; exit it first (long-OK)\n");
+                    return 1;
+                }
+                BusUiCardMode(true);
+                NotifyRefresh();  // fetch now so the card fills with data
+                printf("LVGL card shown — long-OK returns to canvas card\n");
+            } else if (strcmp(argv[1], "canvas") == 0) {
+                BusUiCardMode(false);
+                printf("canvas card restored\n");
+            } else {
+                printf("usage: bus-card lvgl|canvas\n");
+                return 1;
+            }
+            return 0;
+        },
+        nullptr, nullptr, nullptr};
+    esp_console_cmd_register(&card_cmd);
+
     // Gray4 waveform verification hatch: drives the four-level test pattern
     // straight to the panel, bypassing the 1bpp canvas path. Flip rotation is
     // applied at the display boundary (BusDisplayShowGray4), like card paints.
@@ -639,6 +705,39 @@ extern "C" void app_main(void) {
         },
         nullptr, nullptr, nullptr};
     esp_console_cmd_register(&lvgl_fb_cmd);
+
+    // Canvas framebuffer debug dump: bus-canvas-fb [all] — the production
+    // card canvas in the same 1bpp row format as bus-lvgl-fb (bit 1 =
+    // white, bit 0 = ink, MSB first), for pixel checks off-device.
+    static const esp_console_cmd_t canvas_fb_cmd = {
+        "bus-canvas-fb", "Dump canvas framebuffer rows (hex); arg 'all' = all 300",
+        nullptr,
+        +[](int argc, char** argv) -> int {
+            const uint8_t* fb = g_canvas.data();
+            static const int kRows[] = {0,  4,  5,  6,  13, 14,
+                                        50, 100, 150, 200, 250, 299};
+            const bool all = argc > 1 && strcmp(argv[1], "all") == 0;
+            if (!all) {
+                for (int row : kRows) {
+                    printf("row %3d:", row);
+                    for (int b = 0; b < 50; b++) {
+                        printf(" %02x", fb[row * 50 + b]);
+                    }
+                    printf("\n");
+                }
+                return 0;
+            }
+            for (int row = 0; row < 300; row++) {
+                printf("row %3d:", row);
+                for (int b = 0; b < 50; b++) {
+                    printf(" %02x", fb[row * 50 + b]);
+                }
+                printf("\n");
+            }
+            return 0;
+        },
+        nullptr, nullptr, nullptr};
+    esp_console_cmd_register(&canvas_fb_cmd);
 
     // LVGL render debug: bus-lvgl-test — known rectangles + label, then dump
     // the framebuffer with bus-lvgl-fb all to characterize blend artifacts.
@@ -707,8 +806,9 @@ extern "C" void app_main(void) {
         if (!configured) {
             continue;
         }
-        // Never paint the card while a settings page is open.
-        if (BusUiActive()) {
+        // Never paint the card while a settings page is open. Exception:
+        // the LVGL card review mode — the main task keeps feeding it data.
+        if (BusUiActive() && !BusUiCardLvgl()) {
             continue;
         }
         if (!BusWifiConnected()) {

@@ -149,6 +149,7 @@ enum class Page {
     StopList,    // dropdown: all stops
     RouteList,   // dropdown: routes at the chosen stop
     Message,     // transient status text, then returns to g_msg_back
+    BusCard,     // LVGL render of the bus card (review page ahead of swap)
 };
 
 Page g_page = Page::Card;
@@ -200,6 +201,23 @@ int g_kb_len = 0;
 bool g_active = false;
 bool g_open_pending = false;  // BusUiOpenMenu queued an open event
 QueueHandle_t g_events = nullptr;
+
+// ---------- LVGL bus card (review page ahead of the canvas-card swap) ----------
+
+// Event queue payload: key events (buttons + console), card data pushed by
+// the main task, and card-mode switches. Card events carry the snapshot by
+// value — the UI task never reads main-task state directly (no tearing).
+enum UiEventKind : uint8_t { kEvKey = 0, kEvCard = 1, kEvCardMode = 2 };
+
+struct BusUiEvent {
+    uint8_t kind;
+    uint8_t mode_on;      // kEvCardMode: 1 = LVGL card, 0 = canvas card
+    BusKeyEvent key;      // kEvKey
+    BusCardSnapshot card; // kEvCard
+};
+
+BusCardSnapshot g_card_snap = {};
+bool g_card_lvgl = false;  // main loop: push card data instead of canvas paint
 
 // ---------- LVGL widget caches (valid while their page is on screen) ----------
 
@@ -767,6 +785,172 @@ void BuildMessage() {
     lv_obj_align(lbl, LV_ALIGN_CENTER, 0, 0);
 }
 
+// ---------- LVGL bus card ----------
+//
+// Review page for the canvas-card swap: same information architecture as
+// RenderCard (black header bar, dominant hero ETA, weather block, footer
+// rules, status strip) drawn with the modern UI kit and Noto fonts. Data
+// comes from g_card_snap, pushed by the main task after each fetch.
+// Layout constants (content coords; the 1px screen border shifts every
+// child +1/+1 in absolute frame coords — checks must add the offset):
+// ui88 hero @ content y70 -> abs ink 93..159 for round digits (baseline
+// ~158); ui24 unit @ content y133 -> baseline 158 (flat ink bottom 157).
+
+void BuildCard() {
+    g_scr = MakeScreen();
+    lv_obj_t* scr = g_scr;
+    // Panel frame, like the canvas card's final border Rect (the black
+    // header bar covers the top edge, same as the canvas paint order).
+    lv_obj_set_style_border_width(scr, 1, 0);
+    lv_obj_set_style_border_color(scr, lv_color_black(), 0);
+
+    const BusView& v = g_card_snap.view;
+
+    // --- Header bar: solid black, white text (canvas geometry: 62px) ---
+    lv_obj_t* bar = lv_obj_create(scr);
+    lv_obj_set_size(bar, kW, 62);
+    lv_obj_set_pos(bar, 0, 0);
+    StyleBar(bar);
+    lv_obj_t* route = MakeLabel(bar, v.route, &font_ui48);
+    lv_obj_set_style_text_color(route, lv_color_white(), 0);
+    lv_obj_align(route, LV_ALIGN_LEFT_MID, 14, 0);
+    lv_obj_t* clock = MakeLabel(bar, g_card_snap.updated, &font_ui24);
+    lv_obj_set_style_text_color(clock, lv_color_white(), 0);
+    lv_obj_align(clock, LV_ALIGN_RIGHT_MID, -14, 0);
+    lv_obj_update_layout(bar);
+    lv_obj_t* stop = MakeLabel(bar, g_card_snap.stop, &font_ui16);
+    lv_obj_set_style_text_color(stop, lv_color_white(), 0);
+    lv_obj_align(stop, LV_ALIGN_LEFT_MID,
+                 14 + static_cast<int>(lv_obj_get_width(route)) + 14, 0);
+
+    // --- Hero ETA: same content rules as RenderCard ---
+    char num[12] = "--";
+    char unit[8] = "";
+    char sub[64] = "no live data for this route";
+    if (v.has_bus) {
+        if (v.stops_away == 0) {
+            std::snprintf(num, sizeof(num), "NOW");
+            std::snprintf(sub, sizeof(sub), "bus at stop");
+        } else if (v.eta_min >= 0) {
+            std::snprintf(num, sizeof(num), "%d", v.eta_min);
+            std::snprintf(unit, sizeof(unit), "MIN");
+            if (v.km >= 0) {
+                std::snprintf(sub, sizeof(sub), "%d stops - %.1f km",
+                              v.stops_away, v.km);
+            } else {
+                std::snprintf(sub, sizeof(sub), "%d stops", v.stops_away);
+            }
+        } else {
+            std::snprintf(num, sizeof(num), "%d", v.stops_away);
+            std::snprintf(unit, sizeof(unit), "STOPS");
+            if (v.km >= 0) {
+                std::snprintf(sub, sizeof(sub), "%.1f km", v.km);
+            } else {
+                std::snprintf(sub, sizeof(sub), "ETA UNAVAILABLE");
+            }
+        }
+    }
+    lv_obj_t* hero = MakeLabel(scr, num, &font_ui88);
+    lv_obj_set_pos(hero, 16, 70);
+    if (unit[0]) {
+        // Baseline-align the unit with the number: ui88's baseline sits at
+        // abs y158 (content 70 + asc), ui24's ink runs +7..+24 in its box,
+        // so content y=133 puts both baselines on the same row. Round
+        // glyphs (0,3,5,6,8,9) overshoot ~2px below — typographically
+        // correct, flat digits land pixel-exact.
+        lv_obj_update_layout(hero);
+        lv_obj_t* u = MakeLabel(scr, unit, &font_ui24);
+        lv_obj_set_pos(u, 16 + static_cast<int>(lv_obj_get_width(hero)) + 10,
+                       133);
+    }
+    lv_obj_t* subl = MakeLabel(scr, sub, &font_ui24);
+    lv_obj_set_pos(subl, 16, 190);
+
+    // --- Weather block (right of the hero area, canvas positions) ---
+    if (g_card_snap.wx.valid) {
+        char temp[16];
+        std::snprintf(temp, sizeof(temp), "%dC", g_card_snap.wx.temp_c);
+        lv_obj_t* t = MakeLabel(scr, temp, &font_ui48);
+        lv_obj_align(t, LV_ALIGN_TOP_RIGHT, -16, 88);
+        lv_obj_t* wt = MakeLabel(scr, g_card_snap.wx.text, &font_ui16);
+        lv_obj_align(wt, LV_ALIGN_TOP_RIGHT, -16, 148);
+        char rh[16];
+        std::snprintf(rh, sizeof(rh), "RH %d%%", g_card_snap.wx.humidity);
+        lv_obj_t* r = MakeLabel(scr, rh, &font_ui16);
+        lv_obj_align(r, LV_ALIGN_TOP_RIGHT, -16, 168);
+    }
+
+    // --- Footer: 2px rule, NEXT line, ALSO + status (canvas geometry) ---
+    lv_obj_t* rule = lv_obj_create(scr);
+    lv_obj_set_size(rule, kW - 20, 2);
+    lv_obj_set_pos(rule, 10, 226);
+    StyleBar(rule);
+    char nextline[64];
+    if (v.has_next) {
+        if (v.next_eta_min >= 0) {
+            std::snprintf(nextline, sizeof(nextline),
+                          "NEXT %d STOPS - %.1f KM - %dM",
+                          v.next_stops_away, v.next_km, v.next_eta_min);
+        } else if (v.next_km >= 0) {
+            std::snprintf(nextline, sizeof(nextline),
+                          "NEXT %d STOPS - %.1f KM", v.next_stops_away,
+                          v.next_km);
+        } else {
+            std::snprintf(nextline, sizeof(nextline), "NEXT %d STOPS",
+                          v.next_stops_away);
+        }
+    } else if (v.has_stop) {
+        std::snprintf(nextline, sizeof(nextline), "NEXT: NO FOLLOWING BUS");
+    } else {
+        std::snprintf(nextline, sizeof(nextline), "STOP NOT ON ROUTE %s",
+                      v.route);
+    }
+    lv_obj_t* next = MakeLabel(scr, nextline, &font_ui24);
+    lv_label_set_long_mode(next, LV_LABEL_LONG_MODE_DOTS);
+    lv_obj_set_width(next, kW - 24);
+    lv_obj_set_pos(next, 12, 230);
+
+    // Footer text rows sit ~10px above the canvas positions: the canvas
+    // DrawSmall y is bottom-anchored (ALSO ink ~266..275), while these
+    // labels are top-anchored — y=262 puts the ink on the same rows and
+    // keeps a clean 6px gap to the strip rule at y281.
+    lv_obj_t* stat = MakeLabel(scr, g_card_snap.status, &font_ui12);
+    lv_obj_align(stat, LV_ALIGN_TOP_RIGHT, -12, 262);
+    // Trim ALSO so it can never collide with the status text (canvas rule).
+    lv_obj_update_layout(stat);
+    const int sx = kW - 12 - static_cast<int>(lv_obj_get_width(stat));
+    char alson[104];  // "ALSO: " + 96 + NUL
+    std::snprintf(alson, sizeof(alson), "ALSO: %s", g_card_snap.also);
+    lv_obj_t* also = MakeLabel(scr, alson, &font_ui12);
+    lv_label_set_long_mode(also, LV_LABEL_LONG_MODE_DOTS);
+    lv_obj_set_width(also, sx - 24 > 0 ? sx - 24 : 0);
+    lv_obj_set_pos(also, 12, 262);
+
+    // --- Status strip: rule + IP/signal, battery, date/time (canvas) ---
+    lv_obj_t* strip = lv_obj_create(scr);
+    lv_obj_set_size(strip, kW - 12, 1);
+    lv_obj_set_pos(strip, 6, 280);
+    StyleBar(strip);
+    char left[48];
+    std::snprintf(left, sizeof(left), "%s",
+                  g_card_snap.ip[0] ? g_card_snap.ip : "NO WIFI");
+    if (g_card_snap.rssi != 0) {
+        const size_t len = std::strlen(left);
+        std::snprintf(left + len, sizeof(left) - len, " %ddB",
+                      g_card_snap.rssi);
+    }
+    lv_obj_t* ip = MakeLabel(scr, left, &font_ui12);
+    lv_label_set_long_mode(ip, LV_LABEL_LONG_MODE_DOTS);
+    lv_obj_set_width(ip, 160);
+    lv_obj_set_pos(ip, 8, 281);
+    if (g_card_snap.batt[0]) {
+        lv_obj_t* batt = MakeLabel(scr, g_card_snap.batt, &font_ui12);
+        lv_obj_align(batt, LV_ALIGN_TOP_MID, 0, 281);
+    }
+    lv_obj_t* clk = MakeLabel(scr, g_card_snap.clock, &font_ui12);
+    lv_obj_align(clk, LV_ALIGN_TOP_RIGHT, -8, 281);
+}
+
 void ShowPage(Page page) {
     g_page = page;
     if (g_scr != nullptr) {
@@ -797,6 +981,9 @@ void ShowPage(Page page) {
         case Page::RouteList:
             BuildRouteList();
             UpdateRouteList();
+            break;
+        case Page::BusCard:
+            BuildCard();
             break;
         case Page::Message:
             BuildMessage();
@@ -1106,7 +1293,34 @@ void BuildTestScreen() {
     ESP_LOGI(kTag, "test screen rendered");
 }
 
-void HandleEvent(BusKeyEvent ev) {
+void HandleEvent(const BusUiEvent& src) {
+    if (src.kind == kEvCard) {
+        // Fresh card data from the main task: store it; rebuild only while
+        // the LVGL card page is actually on screen.
+        g_card_snap = src.card;
+        if (g_page == Page::BusCard) {
+            ShowPage(Page::BusCard);
+        }
+        return;
+    }
+    if (src.kind == kEvCardMode) {
+        if (src.mode_on) {
+            if (g_active && g_page != Page::BusCard) {
+                ESP_LOGW(kTag, "card mode requested while settings open — ignored");
+                return;
+            }
+            g_card_lvgl = true;
+            g_active = true;
+            ShowPage(Page::BusCard);
+        } else {
+            g_card_lvgl = false;
+            if (g_page == Page::BusCard) {
+                ExitToCard();
+            }
+        }
+        return;
+    }
+    BusKeyEvent ev = src.key;
     if (ev.key == kKeyTest) {
         BuildTestScreen();
         return;
@@ -1282,6 +1496,14 @@ void HandleEvent(BusKeyEvent ev) {
             break;
         }
 
+        case Page::BusCard:
+            // Review page: long-OK drops back to the canvas card.
+            if (ev.key == kKeyOk && ev.type == kPressLong) {
+                g_card_lvgl = false;
+                ExitToCard();
+            }
+            break;
+
         case Page::Message:
             RestoreAfterMessage();
             break;
@@ -1289,7 +1511,7 @@ void HandleEvent(BusKeyEvent ev) {
 }
 
 void UiTask(void*) {
-    BusKeyEvent ev;
+    BusUiEvent ev;
     for (;;) {
         // Poll: events drive the UI, lv_timer_handler renders + flushes.
         // The 20 ms tick also expires the Message page timeout.
@@ -1305,7 +1527,10 @@ void UiTask(void*) {
 
 void Emit(BusKeyEvent event) {
     if (g_events != nullptr) {
-        xQueueSend(g_events, &event, 0);
+        BusUiEvent ev = {};
+        ev.kind = kEvKey;
+        ev.key = event;
+        xQueueSend(g_events, &ev, 0);
     }
 }
 
@@ -1347,10 +1572,34 @@ void BusUiInjectKey(int key, bool long_press) {
     Emit(ev);
 }
 
+void BusUiPushCard(const BusCardSnapshot& snap) {
+    if (g_events == nullptr) {
+        return;
+    }
+    BusUiEvent ev = {};
+    ev.kind = kEvCard;
+    ev.card = snap;
+    xQueueSend(g_events, &ev, 0);
+}
+
+void BusUiCardMode(bool on) {
+    if (g_events == nullptr) {
+        return;
+    }
+    BusUiEvent ev = {};
+    ev.kind = kEvCardMode;
+    ev.mode_on = on ? 1 : 0;
+    xQueueSend(g_events, &ev, 0);
+}
+
+bool BusUiCardLvgl() {
+    return g_card_lvgl;
+}
+
 void BusUiState(char* out, int out_len) {
     static const char* kNames[] = {"card", "menu", "wifi", "pass",
                                    "stopform", "stoplist", "routelist",
-                                   "msg"};
+                                   "msg", "buscard"};
     const int p = static_cast<int>(g_page);
     if (p < 0 || p >= static_cast<int>(sizeof(kNames) / sizeof(kNames[0]))) {
         std::snprintf(out, out_len, "?");
@@ -1369,7 +1618,7 @@ void BusUiState(char* out, int out_len) {
 void BusUiStart(BusConfig* config, void (*on_exit)()) {
     g_config = config;
     g_on_exit = on_exit;
-    g_events = xQueueCreate(8, sizeof(BusKeyEvent));
+    g_events = xQueueCreate(8, sizeof(BusUiEvent));
     if (g_events == nullptr) {
         ESP_LOGE(kTag, "queue alloc failed");
         return;

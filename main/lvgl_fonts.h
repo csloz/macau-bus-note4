@@ -17,3 +17,5 @@ extern const lv_font_t font_cjk12;
 extern const lv_font_t font_ui12;
 extern const lv_font_t font_ui16;
 extern const lv_font_t font_ui24;
+extern const lv_font_t font_ui48;
+extern const lv_font_t font_ui88;
