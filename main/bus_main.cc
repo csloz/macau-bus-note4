@@ -166,9 +166,10 @@ void FillStatusBarData(char (&ip)[24], int& rssi, char (&batt)[16],
     static const char* const kMonths[] = {"JAN", "FEB", "MAR", "APR",
                                           "MAY", "JUN", "JUL", "AUG",
                                           "SEP", "OCT", "NOV", "DEC"};
-    std::snprintf(clock_str, sizeof(clock_str), "%s %d %s %02d:%02d",
-                  kDays[local.tm_wday], local.tm_mday,
-                  kMonths[local.tm_mon], local.tm_hour, local.tm_min);
+    // Date only, no time: the header bar already shows the current time
+    // (user request 2026-12-18 — the strip's HH:MM was redundant).
+    std::snprintf(clock_str, sizeof(clock_str), "%s %d %s",
+                  kDays[local.tm_wday], local.tm_mday, kMonths[local.tm_mon]);
 
     ESP_LOGI(kTag, "statusbar: ip=\"%s\" rssi=%d batt=\"%s\" (%s) clock=\"%s\"",
              ip, rssi, batt, batt_ok ? "ok" : "invalid", clock_str);
@@ -507,7 +508,9 @@ void UpdateOnce(bool background = false) {
 
     NowString(g_updated, sizeof(g_updated));
     if (view.has_stop) {
-        std::snprintf(g_status, sizeof(g_status), "OK %s", g_updated);
+        // Status word only — no update time (the header clock covers it;
+        // user request 2026-12-18).
+        std::snprintf(g_status, sizeof(g_status), "OK");
     }
     ESP_LOGI(kTag,
              "view: route=%s stop=%s found=%d bus=%d stops=%d km=%.1f "

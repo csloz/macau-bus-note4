@@ -43,7 +43,7 @@ struct BusCardSnapshot {
     char ip[24];          // status strip: Wi-Fi IP or empty = "NO WIFI"
     int rssi;             // status strip: dBm, 0 = unknown
     char batt[16];        // status strip: "95% FULL" / "95% CHG" / "95%"
-    char clock[24];       // status strip: "THU 17 DEC 17:45"
+    char clock[24];       // status strip: "THU 17 DEC" (date only, no time)
 };
 
 // Hand the UI task fresh card data. If the LVGL card page is on screen it
