@@ -51,14 +51,17 @@ OK to open, hold OK to back out one level):
 - **CARD** — picks the arrivals-card renderer: **LVGL** (the modern gray
   4-level card, the default) or **CANVAS** (the fast 1-bit path). The choice
   is saved and used on the next boot.
+- **UPDATE SPEED** — sets how often the board re-fetches arrivals and
+  repaints the card: 1, 2, 5, 10, 15 or 30 minutes. Saved to NVS and applied
+  immediately — the next scheduled refresh uses the new interval.
 - **REBOOT** — two-step restart: OK once arms it (the row shows
   "OK=REBOOT?"), OK again restarts the board; any other key disarms.
 - **EXIT** — back to the arrivals card (repaints immediately).
 
 ### The settings UI runs on LVGL 9
 
-Since v2.11.0 the seven interactive screens (menu, wifi list, password
-keyboard, stop form, stop list, route list, messages) are **LVGL 9.6
+Since v2.11.0 the interactive screens (menu, wifi list, password keyboard,
+stop form, stop list, route list, update speed, messages) are **LVGL 9.6
 screens built from styled widgets** — they replaced the hand-rolled canvas
 painting of earlier versions.
 
@@ -133,8 +136,8 @@ Other console commands: `bus-show`, `bus-now` (refresh immediately),
 Once the board is on Wi-Fi, a settings portal is served at
 `http://<board-ip>/` (the IP is shown in the top status strip of the card).
 It shows IP, time, battery state and current settings, and lets you change
-stop, route, Wi-Fi, flip and fast-refresh from any browser. Saving reboots
-the board to apply. `GET /status` returns the same data as JSON.
+stop, route, Wi-Fi, flip, update interval and fast-refresh from any browser.
+Saving reboots the board to apply. `GET /status` returns the same data as JSON.
 
 ### Firmware updates (OTA)
 
@@ -151,8 +154,9 @@ a failed update leaves the old firmware running.
 `bus-set fast on` drives the SSD2683 with a custom external waveform instead
 of the factory OTP waveform: full paints drop from ~1.25 s to ~0.36 s and UI
 scroll bands from ~1 s to ~0.45 s, at the cost of some residual ghosting.
-The scheduled 5-minute background refresh always uses the slow OTP waveform,
-which flashes every pixel and clears the accumulated ghosting.
+The scheduled background refresh (interval set by **UPDATE SPEED**) always
+uses the slow OTP waveform, which flashes every pixel and clears the
+accumulated ghosting.
 
 ## Build
 
@@ -183,8 +187,9 @@ idf.py -p /dev/ttyACM0 build flash monitor
 ## Layout / project map
 
 - `main/bus_main.cc`      — app flow, Quote/0-style card rendering, update loop
-- `main/bus_ui.cc/.h`     — LVGL 9 settings UI: 7 screens (menu, wifi list,
-  password keyboard, stop form, stop list, route list, messages), the LVGL
+- `main/bus_ui.cc/.h`     — LVGL 9 settings UI: 8 screens (menu, wifi list,
+  password keyboard, stop form, stop list, route list, update speed,
+  messages), the LVGL
   gray4 arrivals card, and the key-event queue
 - `main/bus_api.cc/.h`    — DSAT HTTP + cJSON parsing, ETA math, weather
 - `main/bus_config.cc/.h` — NVS config (ssid/pass/stop/route) + console commands

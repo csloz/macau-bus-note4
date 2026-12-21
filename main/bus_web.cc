@@ -22,7 +22,7 @@
 #include "bus_power.h"
 
 #ifndef BUSWEB_VERSION
-#define BUSWEB_VERSION "2.11.0"
+#define BUSWEB_VERSION "2.12.0"
 #endif
 
 namespace {
@@ -253,6 +253,8 @@ std::string PageCss() {
            "border:1px solid #cfd6e0;border-radius:8px;font-size:1rem}"
            "input[type=text]:focus,input[type=password]:focus{outline:none;"
            "border-color:#2b6cb0}"
+           "select{width:100%;padding:10px;border:1px solid #cfd6e0;"
+           "border-radius:8px;font-size:1rem;background:#fff}"
            ".chk{display:flex;align-items:center;gap:8px;margin-top:12px;"
            "font-size:.95rem}"
            "button{width:100%;margin-top:18px;padding:13px;border:0;"
@@ -355,6 +357,19 @@ std::string PageHtml(bool saved) {
     if (g_cfg->fast) html += " checked";
     html += "><label for=fast style=all:unset;cursor:pointer>Fast refresh "
             "(snappier, more ghosting)</label></div>"
+            "<label for=update>Update interval</label>"
+            "<select id=update name=update>";
+    const int kUpdOpts[] = {1, 2, 5, 10, 15, 30};
+    for (int m : kUpdOpts) {
+        html += "<option value=" + std::to_string(m);
+        if (g_cfg->update_min == m) {
+            html += " selected";
+        }
+        std::string every = (m == 1) ? std::string("minute")
+                                     : std::to_string(m) + " minutes";
+        html += ">Every " + every + "</option>";
+    }
+    html += "</select>"
             "<button type=submit>Save &amp; reboot</button>"
             "<p class=note>Settings are stored on the device; the board "
             "restarts to apply them.</p></form></div>";
@@ -362,9 +377,12 @@ std::string PageHtml(bool saved) {
     html += "<div class=card><h2>About</h2><table>"
             "<tr><td>Firmware</td><td>note4-bus " BUSWEB_VERSION "</td></tr>"
             "<tr><td>Updates</td><td><a href=/firmware>Firmware update</a>"
-            "</td></tr>"
-            "<tr><td>Data</td><td>DSAT Macau bus arrivals, Open-Meteo "
-            "weather; 5-minute cycle</td></tr></table></div>";
+            "</td></tr>";
+    html += "<tr><td>Data</td><td>DSAT Macau bus arrivals, Open-Meteo "
+            "weather; refreshes every ";
+    html += std::to_string(g_cfg->update_min);
+    html += (g_cfg->update_min == 1) ? " minute" : " minutes";
+    html += "</td></tr></table></div>";
     html += "</div></body></html>";
     return html;
 }
@@ -413,10 +431,17 @@ esp_err_t HandlerSave(httpd_req_t* req) {
     }
     next.flip = FieldValue(body, "flip", &value) && value == "on" ? 1 : 0;
     next.fast = FieldValue(body, "fast", &value) && value == "on" ? 1 : 0;
+    if (FieldValue(body, "update", &value) && !value.empty()) {
+        const int m = std::atoi(value.c_str());
+        if (m >= 1 && m <= 60) {
+            next.update_min = m;
+        }
+    }
 
     const esp_err_t err = BusConfigSave(next);
-    ESP_LOGI(kTag, "web save: err=%s stop=%s route=%s flip=%d fast=%d",
-             esp_err_to_name(err), next.stop, next.route, next.flip, next.fast);
+    ESP_LOGI(kTag, "web save: err=%s stop=%s route=%s flip=%d fast=%d upd=%d",
+             esp_err_to_name(err), next.stop, next.route, next.flip, next.fast,
+             next.update_min);
 
     const std::string html = PageHtml(true);
     httpd_resp_set_type(req, "text/html");
@@ -437,17 +462,19 @@ esp_err_t HandlerStatus(httpd_req_t* req) {
     time(&now);
     struct tm local = {};
     localtime_r(&now, &local);
-    char body[256];
+    char body[320];
     std::snprintf(body, sizeof(body),
                   "{\"ip\":\"%s\",\"time\":\"%02d:%02d\",\"battery_percent\":"
                   "%d,\"charging\":%s,\"stop\":\"%s\",\"route\":\"%s\","
-                  "\"flip\":%s,\"fast\":%s,\"version\":\"" BUSWEB_VERSION "\"}",
+                  "\"flip\":%s,\"fast\":%s,\"update_min\":%d,\"version\":\""
+                  BUSWEB_VERSION "\"}",
                   ip, local.tm_hour, local.tm_min,
                   pwr.valid ? pwr.percent : -1,
                   pwr.charging ? "true" : "false",
                   g_cfg->stop, g_cfg->route,
                   g_cfg->flip ? "true" : "false",
-                  g_cfg->fast ? "true" : "false");
+                  g_cfg->fast ? "true" : "false",
+                  g_cfg->update_min);
     httpd_resp_set_type(req, "application/json");
     return httpd_resp_send(req, body, HTTPD_RESP_USE_STRLEN);
 }

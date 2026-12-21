@@ -1,6 +1,7 @@
 #include "bus_config.h"
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 #include "argtable3/argtable3.h"
@@ -43,6 +44,7 @@ int CmdShow(int, char**) {
     printf("route %s\n", c.route);
     printf("flip  %s\n", c.flip ? "on" : "off");
     printf("fast  %s\n", c.fast ? "on" : "off");
+    printf("update %d min\n", c.update_min);
     return 0;
 }
 
@@ -69,8 +71,18 @@ int CmdSet(int argc, char** argv) {
     } else if (std::strcmp(key, "fast") == 0) {
         c.fast = (std::strcmp(value, "on") == 0 ||
                   std::strcmp(value, "1") == 0) ? 1 : 0;
+    } else if (std::strcmp(key, "update") == 0) {
+        int m = std::atoi(value);
+        if (m < 1) {
+            m = 1;
+        }
+        if (m > 60) {
+            m = 60;
+        }
+        c.update_min = m;
     } else {
-        printf("unknown key '%s' (ssid pass stop route flip fast)\n", key);
+        printf("unknown key '%s' (ssid pass stop route flip fast update)\n",
+               key);
         return 1;
     }
     printf("set %s; run 'bus-save' then 'bus-reboot'\n", key);
@@ -142,6 +154,10 @@ esp_err_t BusConfigLoad(BusConfig* out) {
     if (nvs_get_u8(handle, "card_lvgl", &card_lvgl) == ESP_OK) {
         out->card_lvgl = card_lvgl ? 1 : 0;
     }
+    uint8_t upd_min = 0;
+    if (nvs_get_u8(handle, "upd_min", &upd_min) == ESP_OK && upd_min >= 1) {
+        out->update_min = upd_min > 60 ? 60 : upd_min;
+    }
     nvs_close(handle);
     return ESP_OK;
 }
@@ -159,6 +175,7 @@ esp_err_t BusConfigSave(const BusConfig& config) {
     nvs_set_u8(handle, "flip", config.flip ? 1 : 0);
     nvs_set_u8(handle, "fast", config.fast ? 1 : 0);
     nvs_set_u8(handle, "card_lvgl", config.card_lvgl ? 1 : 0);
+    nvs_set_u8(handle, "upd_min", (uint8_t)config.update_min);
     err = nvs_commit(handle);
     nvs_close(handle);
     return err;

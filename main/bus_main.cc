@@ -39,8 +39,7 @@
 namespace {
 
 constexpr const char* kTag = "bus.main";
-constexpr const char* kVersion = "2.11.0";
-constexpr TickType_t kRefreshInterval = pdMS_TO_TICKS(5 * 60 * 1000);
+constexpr const char* kVersion = "2.12.0";
 constexpr TickType_t kWifiRetryInterval = pdMS_TO_TICKS(30 * 1000);
 constexpr int kRefreshBit = BIT0;
 
@@ -58,6 +57,20 @@ void NowString(char* out, size_t cap) {
     struct tm local = {};
     localtime_r(&now, &local);
     std::snprintf(out, cap, "%02d:%02d", local.tm_hour, local.tm_min);
+}
+
+// Refresh interval in ticks, from the configured update_min (clamped 1..60).
+// The background UpdateOnce(true) repaints on this cadence, so it doubles as
+// the periodic OTP ghost-clean pass.
+TickType_t UpdateIntervalTicks() {
+    int m = g_config.update_min;
+    if (m < 1) {
+        m = 1;
+    }
+    if (m > 60) {
+        m = 60;
+    }
+    return pdMS_TO_TICKS((uint32_t)m * 60 * 1000);
 }
 
 void NotifyRefresh() {
@@ -831,7 +844,7 @@ extern "C" void app_main(void) {
     for (;;) {
         const EventBits_t bits = xEventGroupWaitBits(
             g_loop_events, kRefreshBit, pdTRUE, pdFALSE,
-            BusWifiConnected() ? kRefreshInterval : kWifiRetryInterval);
+            BusWifiConnected() ? UpdateIntervalTicks() : kWifiRetryInterval);
 
         // Freshly saved config from USB: reboot into the normal boot path.
         if (!configured && BusConfigComplete(g_config)) {

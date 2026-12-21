@@ -64,7 +64,7 @@ constexpr int kStopRowsVisible = 14;
 constexpr int kRouteRowH = 36;
 constexpr int kRouteRowsVisible = 6;
 constexpr int kRouteY0 = 52;
-constexpr int kMenuRowH = 36;  // 6 rows fit above the hint at kHintY=282
+constexpr int kMenuRowH = 32;  // 7 rows fit above the hint at kHintY=282
 constexpr int kMenuY0 = 52;
 
 // ---------- keyboard cell model (unchanged from the canvas UI) ----------
@@ -148,6 +148,7 @@ enum class Page {
     StopForm,    // STOP + ROUTE dropdown fields with OK / CANCEL buttons
     StopList,    // dropdown: all stops
     RouteList,   // dropdown: routes at the chosen stop
+    UpdateList,  // update-speed selector (refresh interval in minutes)
     Message,     // transient status text, then returns to g_msg_back
     BusCard,     // LVGL render of the bus card (review page ahead of swap)
 };
@@ -164,12 +165,13 @@ void (*g_on_exit)() = nullptr;
 int g_menu_sel = 0;
 bool g_reboot_armed = false;  // REBOOT item: first OK arms, second OK confirms
 constexpr const char* kMenuItems[] = {"WIFI SETUP", "BUS STOP",
-                                      "FLIP DISPLAY", "CARD", "REBOOT",
-                                      "EXIT"};
-constexpr int kMenuCount = 6;
+                                      "FLIP DISPLAY", "CARD", "UPDATE SPEED",
+                                      "REBOOT", "EXIT"};
+constexpr int kMenuCount = 7;
 constexpr int kMenuFlip = 2;
 constexpr int kMenuCard = 3;
-constexpr int kMenuReboot = 4;
+constexpr int kMenuUpdate = 4;
+constexpr int kMenuReboot = 5;
 
 // Wifi list
 BusWifiAp g_aps[15];
@@ -263,6 +265,15 @@ lv_obj_t* g_stop_cns[kStopRowsVisible] = {};
 // Route list rows
 lv_obj_t* g_route_rows[kRouteRowsVisible] = {};
 lv_obj_t* g_route_labels[kRouteRowsVisible] = {};
+
+// Update-speed selector (refresh interval options)
+constexpr const char* kUpdateOptions[] = {"1 MIN",  "2 MIN",  "5 MIN",
+                                          "10 MIN", "15 MIN", "30 MIN"};
+constexpr int kUpdateOptionVals[] = {1, 2, 5, 10, 15, 30};
+constexpr int kUpdateOptionCount = 6;
+int g_update_sel = 0;  // index into kUpdateOptions
+lv_obj_t* g_update_rows[kUpdateOptionCount] = {};
+lv_obj_t* g_update_labels[kUpdateOptionCount] = {};
 
 // ---------- LVGL helpers ----------
 
@@ -473,6 +484,9 @@ void UpdateMenu() {
             v = BusDisplayGetFlip() ? "ON" : "OFF";
         } else if (i == kMenuCard) {
             v = g_config->card_lvgl ? "LVGL" : "CANVAS";
+        } else if (i == kMenuUpdate) {
+            std::snprintf(val, sizeof(val), "%d MIN", g_config->update_min);
+            v = val;
         } else if (i == kMenuReboot) {
             v = g_reboot_armed ? "OK=REBOOT?" : "";
         }
@@ -784,6 +798,38 @@ void UpdateRouteList() {
     }
 }
 
+void BuildUpdateList() {
+    g_scr = MakeScreen();
+    MakeHeader(g_scr, "UPDATE SPEED");
+    for (int row = 0; row < kUpdateOptionCount; row++) {
+        g_update_rows[row] =
+            MakeRow(g_scr, 0, kRouteY0 + row * kRouteRowH, kW, kRouteRowH);
+        g_update_labels[row] =
+            MakeLabel(g_update_rows[row], kUpdateOptions[row], &font_ui24);
+        lv_obj_align(g_update_labels[row], LV_ALIGN_LEFT_MID, 20, 0);
+    }
+    MakeHint(g_scr, "OK=choose  HOLD OK=back");
+}
+
+void UpdateUpdateList() {
+    for (int row = 0; row < kUpdateOptionCount; row++) {
+        SetSel(g_update_rows[row], row == g_update_sel, 0,
+               {g_update_labels[row]});
+    }
+}
+
+void StartUpdateList() {
+    // Default the selection to the currently stored interval.
+    g_update_sel = 2;  // 5 MIN
+    for (int i = 0; i < kUpdateOptionCount; i++) {
+        if (kUpdateOptionVals[i] == g_config->update_min) {
+            g_update_sel = i;
+            break;
+        }
+    }
+    ShowPage(Page::UpdateList);
+}
+
 void BuildMessage() {
     g_scr = MakeScreen();
     // Toast-style card (no header): transient status text.
@@ -1000,6 +1046,10 @@ void ShowPage(Page page) {
         case Page::RouteList:
             BuildRouteList();
             UpdateRouteList();
+            break;
+        case Page::UpdateList:
+            BuildUpdateList();
+            UpdateUpdateList();
             break;
         case Page::BusCard:
             BuildCard();
@@ -1415,6 +1465,8 @@ void HandleEvent(const BusUiEvent& src) {
                             g_card_lvgl = false;
                             ExitToCard();              // canvas card
                         }
+                    } else if (g_menu_sel == kMenuUpdate) {
+                        StartUpdateList();
                     } else if (g_menu_sel == kMenuReboot) {
                         // Two-step so a mis-tap near EXIT can't reboot:
                         // first OK arms (value shows OK=REBOOT?), second
@@ -1548,6 +1600,33 @@ void HandleEvent(const BusUiEvent& src) {
             break;
         }
 
+        case Page::UpdateList: {
+            if (ev.key == kKeyOk && ev.type == kPressLong) {
+                ShowPage(Page::Menu);
+                break;
+            }
+            if (ev.type == kPressClick) {
+                if (ev.key == kKeyUp) {
+                    g_update_sel = (g_update_sel + kUpdateOptionCount - 1) %
+                                   kUpdateOptionCount;
+                } else if (ev.key == kKeyDown) {
+                    g_update_sel = (g_update_sel + 1) % kUpdateOptionCount;
+                } else if (ev.key == kKeyOk) {
+                    g_config->update_min = kUpdateOptionVals[g_update_sel];
+                    BusConfigSave(*g_config);
+                    ESP_LOGI(kTag, "update interval -> %d min",
+                             g_config->update_min);
+                    if (g_on_exit != nullptr) {
+                        g_on_exit();  // wake the loop: apply the new interval
+                    }
+                    ShowMessage("UPDATE SAVED", Page::Menu, 8000);
+                    break;
+                }
+                UpdateUpdateList();
+            }
+            break;
+        }
+
         case Page::BusCard:
             // Review page: long-OK drops back to the canvas card.
             if (ev.key == kKeyOk && ev.type == kPressLong) {
@@ -1651,7 +1730,7 @@ bool BusUiCardLvgl() {
 void BusUiState(char* out, int out_len) {
     static const char* kNames[] = {"card", "menu", "wifi", "pass",
                                    "stopform", "stoplist", "routelist",
-                                   "msg", "buscard"};
+                                   "updatelist", "msg", "buscard"};
     const int p = static_cast<int>(g_page);
     if (p < 0 || p >= static_cast<int>(sizeof(kNames) / sizeof(kNames[0]))) {
         std::snprintf(out, out_len, "?");
@@ -1663,6 +1742,7 @@ void BusUiState(char* out, int out_len) {
                   : g_page == Page::RouteList ? g_route_sel
                   : g_page == Page::Menu ? g_menu_sel
                   : g_page == Page::WifiList ? g_wifi_sel
+                  : g_page == Page::UpdateList ? g_update_sel
                   : -1,
                   g_stop_count, g_route_count, g_ap_count);
 }
