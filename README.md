@@ -27,7 +27,7 @@ matching layout. Photo taken minutes apart (17:10 vs 17:11).*
 Hold **OK** on the normal card to open the settings menu (UP/DOWN to pick,
 OK to open, hold OK to back out one level):
 
-![All settings pages: menu, stop form, stop list, route list, wifi, password keyboard](docs/screenshots/settings-ui-all.png)
+![All settings pages: menu, update speed, stop form, stop list, route list, wifi, password keyboard](docs/screenshots/settings-ui-all.png)
 
 - **WIFI SETUP** — scans and lists networks by signal strength; each row
   shows a 4-bar signal glyph on the right (Chinese and long SSIDs render in
